@@ -1,0 +1,674 @@
+"""Typed configuration models, validation, and environment/TOML loaders."""
+
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from collections.abc import Mapping
+from dataclasses import asdict
+from dataclasses import dataclass
+from dataclasses import field
+from pathlib import Path
+from typing import Any
+from typing import Literal
+
+from task_factory.errors import ConfigurationError
+from task_factory.logging import LogFormat
+from task_factory.logging import redact_sensitive_data
+
+ExecutionBackend = Literal["auto", "wsl", "native"]
+WorkspaceStrategy = Literal["git_clone", "directory_copy"]
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
+
+DEFAULT_REPO_PATH = Path("../pallets click repo/click")
+DEFAULT_BASE_COMMIT = "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1"
+DEFAULT_EXPECTED_VERSION = "8.5.1"
+
+_SHA1_HEX_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_VERSION_RE = re.compile(r"^\d+(?:\.\d+){0,2}$")
+_ENV_LINE_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+
+
+def parse_version_tuple(version_str: str) -> tuple[int, int, int]:
+    """Parse a semantic version string (major[.minor[.patch]]) into a 3-tuple."""
+    cleaned = version_str.strip()
+    if not cleaned or not _VERSION_RE.match(cleaned):
+        raise ConfigurationError(
+            f"Invalid semantic version string: {version_str!r}",
+            code="CONFIG_INVALID_VERSION",
+            details={"value": version_str},
+            hint="Expected a numeric version like '0.25.0' or '3.13'.",
+        )
+    parts = [int(part) for part in cleaned.split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2])
+
+
+def _parse_bool(value: Any, *, field_name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    raise ConfigurationError(
+        f"Invalid boolean value for {field_name}: {value!r}",
+        code="CONFIG_INVALID_BOOL",
+        details={"field": field_name, "value": value},
+        hint="Use true/false, yes/no, 1/0, or on/off.",
+    )
+
+
+def _parse_positive_int(value: Any, *, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise ConfigurationError(
+            f"Expected integer for {field_name}, got boolean {value!r}.",
+            code="CONFIG_INVALID_INT",
+            details={"field": field_name, "value": value},
+        )
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(
+            f"Invalid integer value for {field_name}: {value!r}",
+            code="CONFIG_INVALID_INT",
+            details={"field": field_name, "value": value},
+        ) from exc
+    if parsed <= 0:
+        raise ConfigurationError(
+            f"{field_name} must be greater than zero (got {parsed}).",
+            code="CONFIG_OUT_OF_RANGE",
+            details={"field": field_name, "value": parsed},
+        )
+    return parsed
+
+
+def _require_non_empty_str(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigurationError(
+            f"{field_name} must be a non-empty string.",
+            code="CONFIG_EMPTY_STRING",
+            details={"field": field_name, "value": value},
+        )
+    return value.strip()
+
+
+def _coerce_path(value: Any, *, field_name: str) -> Path:
+    if isinstance(value, Path):
+        text = str(value)
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        raise ConfigurationError(
+            f"{field_name} must be a filesystem path.",
+            code="CONFIG_INVALID_PATH",
+            details={"field": field_name, "value": value},
+        )
+    if not text:
+        raise ConfigurationError(
+            f"{field_name} must not be empty.",
+            code="CONFIG_EMPTY_PATH",
+            details={"field": field_name},
+        )
+    return Path(text)
+
+
+def _parse_tools_tuple(value: Any, *, field_name: str) -> tuple[str, ...]:
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        items = [_require_non_empty_str(item, field_name=field_name) for item in value]
+    else:
+        raise ConfigurationError(
+            f"{field_name} must be a list of tool names or a comma-separated string.",
+            code="CONFIG_INVALID_LIST",
+            details={"field": field_name, "value": value},
+        )
+    return tuple(dict.fromkeys(items))
+
+
+def _unquote_env_value(raw: str) -> str:
+    stripped = raw.strip()
+    if not stripped:
+        return ""
+    if (stripped.startswith('"') and stripped.endswith('"')) or (
+        stripped.startswith("'") and stripped.endswith("'")
+    ):
+        if len(stripped) >= 2:
+            inner = stripped[1:-1]
+            if stripped.startswith('"'):
+                return (
+                    inner.replace('\\"', '"')
+                    .replace("\\n", "\n")
+                    .replace("\\t", "\t")
+                )
+            return inner
+    # Unquoted value: strip trailing inline comment preceded by whitespace.
+    if " #" in stripped:
+        stripped = stripped.split(" #", 1)[0].rstrip()
+    return stripped
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Parse a `.env` file into key-value pairs without mutating `os.environ`."""
+    if not path.exists():
+        raise ConfigurationError(
+            f"Environment file not found: {path}",
+            code="CONFIG_ENV_FILE_MISSING",
+            details={"path": str(path)},
+        )
+    if not path.is_file():
+        raise ConfigurationError(
+            f"Environment path is not a file: {path}",
+            code="CONFIG_ENV_FILE_INVALID",
+            details={"path": str(path)},
+        )
+
+    parsed: dict[str, str] = {}
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for line_no, raw_line in enumerate(lines, start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _ENV_LINE_RE.match(stripped)
+        if not match:
+            raise ConfigurationError(
+                f"Malformed line {line_no} in env file {path}: {raw_line!r}",
+                code="CONFIG_ENV_SYNTAX_ERROR",
+                details={"path": str(path), "line": line_no},
+                hint="Use KEY=VALUE syntax or prefix comments with '#'.",
+            )
+        key, raw_value = match.groups()
+        parsed[key] = _unquote_env_value(raw_value)
+    return parsed
+
+
+@dataclass(frozen=True)
+class RepositoryConfig:
+    """Target repository identity and baseline invariants."""
+
+    path: Path = DEFAULT_REPO_PATH
+    expected_base_commit: str = DEFAULT_BASE_COMMIT
+    expected_version: str | None = DEFAULT_EXPECTED_VERSION
+    require_clean_worktree: bool = True
+    test_runner: Literal["pytest"] = "pytest"
+    preserve_repo_pytest_config: bool = True
+
+    def __post_init__(self) -> None:
+        path = _coerce_path(self.path, field_name="repository.path")
+        object.__setattr__(self, "path", path)
+
+        commit = _require_non_empty_str(
+            self.expected_base_commit,
+            field_name="repository.expected_base_commit",
+        )
+        if not _SHA1_HEX_RE.match(commit):
+            raise ConfigurationError(
+                f"repository.expected_base_commit must be a 40-char hex SHA-1 (got {commit!r}).",
+                code="CONFIG_INVALID_COMMIT",
+                details={"field": "repository.expected_base_commit", "value": commit},
+            )
+        object.__setattr__(self, "expected_base_commit", commit.lower())
+
+        if self.expected_version is not None:
+            cleaned_ver = self.expected_version.strip()
+            object.__setattr__(self, "expected_version", cleaned_ver or None)
+
+        object.__setattr__(
+            self,
+            "require_clean_worktree",
+            _parse_bool(self.require_clean_worktree, field_name="repository.require_clean_worktree"),
+        )
+        if self.test_runner != "pytest":
+            raise ConfigurationError(
+                f"Unsupported repository.test_runner: {self.test_runner!r}",
+                code="CONFIG_UNSUPPORTED_RUNNER",
+                details={"field": "repository.test_runner", "value": self.test_runner},
+                hint="Only 'pytest' is supported.",
+            )
+        object.__setattr__(
+            self,
+            "preserve_repo_pytest_config",
+            _parse_bool(
+                self.preserve_repo_pytest_config,
+                field_name="repository.preserve_repo_pytest_config",
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class RuntimeEnvironmentConfig:
+    """Host and Linux/WSL runtime requirements for Docker and Harbor."""
+
+    execution_backend: ExecutionBackend = "auto"
+    wsl_distro: str = "Ubuntu"
+    harbor_executable: str = "harbor"
+    harbor_min_version: str = "0.25.0"
+    harbor_max_version_exclusive: str = "0.26.0"
+    python_min_version: str = "3.11.0"
+    target_linux_python_version: str = "3.13"
+    required_system_tools: tuple[str, ...] = ("less",)
+    command_timeout_seconds: int = 120
+
+    def __post_init__(self) -> None:
+        if self.execution_backend not in ("auto", "wsl", "native"):
+            raise ConfigurationError(
+                f"Invalid environment.execution_backend: {self.execution_backend!r}",
+                code="CONFIG_INVALID_BACKEND",
+                details={"field": "environment.execution_backend"},
+                hint="Choose one of: auto, wsl, native.",
+            )
+        object.__setattr__(
+            self,
+            "wsl_distro",
+            _require_non_empty_str(self.wsl_distro, field_name="environment.wsl_distro"),
+        )
+        object.__setattr__(
+            self,
+            "harbor_executable",
+            _require_non_empty_str(
+                self.harbor_executable,
+                field_name="environment.harbor_executable",
+            ),
+        )
+
+        min_h = parse_version_tuple(self.harbor_min_version)
+        max_h = parse_version_tuple(self.harbor_max_version_exclusive)
+        if min_h >= max_h:
+            raise ConfigurationError(
+                "environment.harbor_min_version must be strictly lower than "
+                "environment.harbor_max_version_exclusive.",
+                code="CONFIG_INVALID_VERSION_RANGE",
+                details={
+                    "harbor_min_version": self.harbor_min_version,
+                    "harbor_max_version_exclusive": self.harbor_max_version_exclusive,
+                },
+            )
+        parse_version_tuple(self.python_min_version)
+        parse_version_tuple(self.target_linux_python_version)
+
+        object.__setattr__(
+            self,
+            "required_system_tools",
+            _parse_tools_tuple(
+                self.required_system_tools,
+                field_name="environment.required_system_tools",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "command_timeout_seconds",
+            _parse_positive_int(
+                self.command_timeout_seconds,
+                field_name="environment.command_timeout_seconds",
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class WorkspaceConfig:
+    """Configuration for isolated per-task temporary workspaces."""
+
+    root_dir: Path = Path(".task-factory-workspaces")
+    cleanup_on_exit: bool = True
+    isolation_strategy: WorkspaceStrategy = "git_clone"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "root_dir",
+            _coerce_path(self.root_dir, field_name="workspace.root_dir"),
+        )
+        object.__setattr__(
+            self,
+            "cleanup_on_exit",
+            _parse_bool(self.cleanup_on_exit, field_name="workspace.cleanup_on_exit"),
+        )
+        if self.isolation_strategy not in ("git_clone", "directory_copy"):
+            raise ConfigurationError(
+                f"Unsupported workspace.isolation_strategy: {self.isolation_strategy!r}",
+                code="CONFIG_INVALID_WORKSPACE_STRATEGY",
+                details={"field": "workspace.isolation_strategy"},
+                hint="Choose 'git_clone' or 'directory_copy'.",
+            )
+
+
+@dataclass(frozen=True)
+class LoggingConfig:
+    """Structured logging settings."""
+
+    level: LogLevel = "INFO"
+    format: LogFormat = "console"
+    file: Path | None = None
+
+    def __post_init__(self) -> None:
+        normalized_level = _require_non_empty_str(self.level, field_name="logging.level").upper()
+        if normalized_level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
+            raise ConfigurationError(
+                f"Unsupported logging.level: {self.level!r}",
+                code="CONFIG_INVALID_LOG_LEVEL",
+                details={"field": "logging.level"},
+                hint="Choose one of: DEBUG, INFO, WARNING, ERROR.",
+            )
+        object.__setattr__(self, "level", normalized_level)
+
+        normalized_format = _require_non_empty_str(self.format, field_name="logging.format").lower()
+        if normalized_format not in ("console", "json"):
+            raise ConfigurationError(
+                f"Unsupported logging.format: {self.format!r}",
+                code="CONFIG_INVALID_LOG_FORMAT",
+                details={"field": "logging.format"},
+                hint="Choose 'console' or 'json'.",
+            )
+        object.__setattr__(self, "format", normalized_format)
+
+        if self.file is not None:
+            if isinstance(self.file, str) and not self.file.strip():
+                object.__setattr__(self, "file", None)
+            else:
+                object.__setattr__(self, "file", _coerce_path(self.file, field_name="logging.file"))
+
+
+@dataclass(frozen=True)
+class FactoryConfig:
+    """Top-level typed configuration for Coding Task Factory."""
+
+    repository: RepositoryConfig = field(default_factory=RepositoryConfig)
+    environment: RuntimeEnvironmentConfig = field(default_factory=RuntimeEnvironmentConfig)
+    workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
+    artifacts_dir: Path = Path("artifacts")
+    config_source: str = "defaults"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "artifacts_dir",
+            _coerce_path(self.artifacts_dir, field_name="artifacts_dir"),
+        )
+
+    def resolve_paths(self, base_dir: Path | None = None) -> FactoryConfig:
+        """Resolve all relative paths consistently against `base_dir` (default: CWD)."""
+        anchor = (base_dir or Path.cwd()).expanduser().resolve()
+
+        def _resolve(p: Path) -> Path:
+            expanded = p.expanduser()
+            return expanded.resolve() if expanded.is_absolute() else (anchor / expanded).resolve()
+
+        resolved_log_file = _resolve(self.logging.file) if self.logging.file else None
+        return FactoryConfig(
+            repository=RepositoryConfig(
+                path=_resolve(self.repository.path),
+                expected_base_commit=self.repository.expected_base_commit,
+                expected_version=self.repository.expected_version,
+                require_clean_worktree=self.repository.require_clean_worktree,
+                test_runner=self.repository.test_runner,
+                preserve_repo_pytest_config=self.repository.preserve_repo_pytest_config,
+            ),
+            environment=self.environment,
+            workspace=WorkspaceConfig(
+                root_dir=_resolve(self.workspace.root_dir),
+                cleanup_on_exit=self.workspace.cleanup_on_exit,
+                isolation_strategy=self.workspace.isolation_strategy,
+            ),
+            logging=LoggingConfig(
+                level=self.logging.level,
+                format=self.logging.format,
+                file=resolved_log_file,
+            ),
+            artifacts_dir=_resolve(self.artifacts_dir),
+            config_source=self.config_source,
+        )
+
+    def to_dict(self, *, redact_secrets: bool = True) -> dict[str, Any]:
+        """Serialize the config to a JSON-compatible dictionary."""
+        raw = asdict(self)
+        serializable = _normalize_for_json(raw)
+        if redact_secrets:
+            return redact_sensitive_data(serializable)
+        return serializable
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, source: str = "dict") -> FactoryConfig:
+        """Construct and validate `FactoryConfig` from a nested mapping."""
+        if not isinstance(data, Mapping):
+            raise ConfigurationError(
+                "Configuration payload must be a mapping.",
+                code="CONFIG_INVALID_STRUCTURE",
+            )
+
+        known_top_keys = {
+            "repository",
+            "environment",
+            "workspace",
+            "logging",
+            "artifacts_dir",
+            "config_source",
+        }
+        unknown = set(data.keys()) - known_top_keys
+        if unknown:
+            raise ConfigurationError(
+                f"Unknown top-level configuration keys: {sorted(unknown)}",
+                code="CONFIG_UNKNOWN_KEYS",
+                details={"unknown_keys": sorted(unknown)},
+            )
+
+        repo_data = _expect_section(data, "repository", allowed_keys={
+            "path",
+            "expected_base_commit",
+            "expected_version",
+            "require_clean_worktree",
+            "test_runner",
+            "preserve_repo_pytest_config",
+        })
+        env_data = _expect_section(data, "environment", allowed_keys={
+            "execution_backend",
+            "wsl_distro",
+            "harbor_executable",
+            "harbor_min_version",
+            "harbor_max_version_exclusive",
+            "python_min_version",
+            "target_linux_python_version",
+            "required_system_tools",
+            "command_timeout_seconds",
+        })
+        ws_data = _expect_section(data, "workspace", allowed_keys={
+            "root_dir",
+            "cleanup_on_exit",
+            "isolation_strategy",
+        })
+        log_data = _expect_section(data, "logging", allowed_keys={
+            "level",
+            "format",
+            "file",
+        })
+
+        return cls(
+            repository=RepositoryConfig(**repo_data),
+            environment=RuntimeEnvironmentConfig(**env_data),
+            workspace=WorkspaceConfig(**ws_data),
+            logging=LoggingConfig(**log_data),
+            artifacts_dir=data.get("artifacts_dir", Path("artifacts")),
+            config_source=str(data.get("config_source", source)),
+        )
+
+    @classmethod
+    def from_toml(cls, path: Path) -> FactoryConfig:
+        """Load and validate configuration from a TOML file."""
+        if not path.exists():
+            raise ConfigurationError(
+                f"Configuration file not found: {path}",
+                code="CONFIG_FILE_MISSING",
+                details={"path": str(path)},
+            )
+        if not path.is_file():
+            raise ConfigurationError(
+                f"Configuration path is not a file: {path}",
+                code="CONFIG_FILE_INVALID",
+                details={"path": str(path)},
+            )
+        try:
+            with path.open("rb") as fh:
+                parsed = tomllib.load(fh)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigurationError(
+                f"Failed to parse TOML configuration {path}: {exc}",
+                code="CONFIG_TOML_PARSE_ERROR",
+                details={"path": str(path)},
+            ) from exc
+
+        return cls.from_dict(parsed, source=f"toml:{path}")
+
+
+def _expect_section(
+    data: Mapping[str, Any],
+    key: str,
+    *,
+    allowed_keys: set[str] | None = None,
+) -> dict[str, Any]:
+    section = data.get(key, {})
+    if section is None:
+        return {}
+    if not isinstance(section, Mapping):
+        raise ConfigurationError(
+            f"Section '{key}' must be a mapping.",
+            code="CONFIG_INVALID_SECTION",
+            details={"section": key},
+        )
+    if allowed_keys is not None:
+        unknown = set(section.keys()) - allowed_keys
+        if unknown:
+            raise ConfigurationError(
+                f"Unknown keys in section '{key}': {sorted(unknown)}",
+                code="CONFIG_UNKNOWN_KEYS",
+                details={"section": key, "unknown_keys": sorted(unknown)},
+            )
+    return dict(section)
+
+
+def _normalize_for_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _normalize_for_json(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [_normalize_for_json(item) for item in value]
+    if isinstance(value, list):
+        return [_normalize_for_json(item) for item in value]
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def _deep_merge(base: dict[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, val in patch.items():
+        if isinstance(val, Mapping) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def _env_to_nested_dict(env_map: Mapping[str, str]) -> dict[str, Any]:
+    nested: dict[str, Any] = {
+        "repository": {},
+        "environment": {},
+        "workspace": {},
+        "logging": {},
+    }
+
+    mapping: dict[str, tuple[str | None, str]] = {
+        "CTF_REPO_PATH": ("repository", "path"),
+        "CTF_EXPECTED_BASE_COMMIT": ("repository", "expected_base_commit"),
+        "CTF_EXPECTED_VERSION": ("repository", "expected_version"),
+        "CTF_REQUIRE_CLEAN_WORKTREE": ("repository", "require_clean_worktree"),
+        "CTF_PRESERVE_REPO_PYTEST_CONFIG": ("repository", "preserve_repo_pytest_config"),
+        "CTF_EXECUTION_BACKEND": ("environment", "execution_backend"),
+        "CTF_WSL_DISTRO": ("environment", "wsl_distro"),
+        "CTF_HARBOR_BIN": ("environment", "harbor_executable"),
+        "CTF_HARBOR_MIN_VERSION": ("environment", "harbor_min_version"),
+        "CTF_HARBOR_MAX_VERSION_EXCLUSIVE": ("environment", "harbor_max_version_exclusive"),
+        "CTF_PYTHON_MIN_VERSION": ("environment", "python_min_version"),
+        "CTF_TARGET_LINUX_PYTHON_VERSION": ("environment", "target_linux_python_version"),
+        "CTF_REQUIRED_SYSTEM_TOOLS": ("environment", "required_system_tools"),
+        "CTF_COMMAND_TIMEOUT_SECONDS": ("environment", "command_timeout_seconds"),
+        "CTF_WORKSPACE_ROOT": ("workspace", "root_dir"),
+        "CTF_WORKSPACE_CLEANUP": ("workspace", "cleanup_on_exit"),
+        "CTF_WORKSPACE_STRATEGY": ("workspace", "isolation_strategy"),
+        "CTF_LOG_LEVEL": ("logging", "level"),
+        "CTF_LOG_FORMAT": ("logging", "format"),
+        "CTF_LOG_FILE": ("logging", "file"),
+        "CTF_ARTIFACTS_DIR": (None, "artifacts_dir"),
+    }
+
+    for env_key, (section, target_key) in mapping.items():
+        if env_key not in env_map:
+            continue
+        raw_val = env_map[env_key]
+        if raw_val == "" and env_key in {"CTF_EXPECTED_VERSION", "CTF_LOG_FILE"}:
+            parsed_val: Any = None
+        elif raw_val == "":
+            continue
+        else:
+            parsed_val = raw_val
+
+        if section is None:
+            nested[target_key] = parsed_val
+        else:
+            nested[section][target_key] = parsed_val
+
+    return {k: v for k, v in nested.items() if v != {}}
+
+
+def load_config(
+    *,
+    config_path: Path | None = None,
+    env_file: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+    base_dir: Path | None = None,
+    resolve_paths: bool = True,
+) -> FactoryConfig:
+    """Load configuration with precedence: overrides > env > .env > TOML > defaults."""
+    sources: list[str] = ["defaults"]
+    data: dict[str, Any] = {}
+    effective_base = base_dir
+
+    if config_path is not None:
+        toml_cfg = FactoryConfig.from_toml(config_path)
+        data = _deep_merge(data, toml_cfg.to_dict(redact_secrets=False))
+        sources.append(f"toml:{config_path}")
+        if effective_base is None:
+            effective_base = config_path.resolve().parent
+
+    resolved_env_file = env_file
+    if resolved_env_file is None:
+        candidate = Path.cwd() / ".env"
+        if candidate.is_file():
+            resolved_env_file = candidate
+
+    merged_env: dict[str, str] = {}
+    if resolved_env_file is not None:
+        merged_env.update(parse_env_file(resolved_env_file))
+        sources.append(f"env_file:{resolved_env_file}")
+
+    process_env = dict(os.environ if environ is None else environ)
+    merged_env.update(process_env)
+    env_patch = _env_to_nested_dict(merged_env)
+    if env_patch:
+        data = _deep_merge(data, env_patch)
+        if any(k.startswith("CTF_") for k in process_env):
+            sources.append("env")
+
+    if overrides:
+        data = _deep_merge(data, overrides)
+        sources.append("cli_overrides")
+
+    data["config_source"] = " -> ".join(sources)
+    cfg = FactoryConfig.from_dict(data, source=data["config_source"])
+    if resolve_paths:
+        return cfg.resolve_paths(base_dir=effective_base)
+    return cfg
