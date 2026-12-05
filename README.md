@@ -29,7 +29,7 @@ coding-task-factory/
 │       ├── logging.py              # Console & JSON structured logging with secret redaction
 │       ├── py.typed                # PEP 561 type-marker
 │       ├── repo_verifier.py        # Read-only Git baseline, commit, version, and pytest config verifier
-│       └── workspace.py            # Isolated temporary workspace (`git clone` / bundle fallback / copy)
+│       └── workspace.py            # Isolated temporary `--no-hardlinks` Git clone workspace manager
 └── tests/
     ├── conftest.py
     ├── test_cli.py
@@ -122,6 +122,8 @@ Configuration precedence (highest to lowest):
 | `CTF_HARBOR_MIN_VERSION` | `0.25.0` | Minimum supported Harbor version (inclusive) |
 | `CTF_HARBOR_MAX_VERSION_EXCLUSIVE` | `0.26.0` | Maximum Harbor version boundary (exclusive) |
 | `CTF_REQUIRED_SYSTEM_TOOLS` | `less` | Comma-separated Linux tools checked in the Linux/WSL environment |
+| `CTF_WORKSPACE_ROOT` | `.task-factory-workspaces` | Temporary workspace directory root (must reside outside `CTF_REPO_PATH`) |
+| `CTF_WORKSPACE_STRATEGY` | `git_clone` | Isolated `--no-hardlinks` Git clone strategy (only `git_clone` is supported) |
 
 ---
 

@@ -29,6 +29,7 @@ from task_factory.repo_verifier import assert_repository_verified
 from task_factory.repo_verifier import verify_repository
 from task_factory.workspace import TemporaryRepoWorkspace
 from task_factory.workspace import create_isolated_workspace
+from task_factory.workspace import validate_workspace_root
 
 __version__ = "0.1.0"
 
@@ -58,6 +59,7 @@ __all__ = [
     "create_isolated_workspace",
     "get_logger",
     "load_config",
+    "validate_workspace_root",
     "verify_environment",
     "verify_repository",
     "windows_path_to_wsl",

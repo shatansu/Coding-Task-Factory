@@ -18,7 +18,7 @@ from task_factory.logging import LogFormat
 from task_factory.logging import redact_sensitive_data
 
 ExecutionBackend = Literal["auto", "wsl", "native"]
-WorkspaceStrategy = Literal["git_clone", "directory_copy"]
+WorkspaceStrategy = Literal["git_clone"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
 DEFAULT_REPO_PATH = Path("../pallets click repo/click")
@@ -328,12 +328,12 @@ class WorkspaceConfig:
             "cleanup_on_exit",
             _parse_bool(self.cleanup_on_exit, field_name="workspace.cleanup_on_exit"),
         )
-        if self.isolation_strategy not in ("git_clone", "directory_copy"):
+        if self.isolation_strategy != "git_clone":
             raise ConfigurationError(
                 f"Unsupported workspace.isolation_strategy: {self.isolation_strategy!r}",
                 code="CONFIG_INVALID_WORKSPACE_STRATEGY",
                 details={"field": "workspace.isolation_strategy"},
-                hint="Choose 'git_clone' or 'directory_copy'.",
+                hint="Only 'git_clone' is supported.",
             )
 
 

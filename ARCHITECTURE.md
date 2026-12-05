@@ -91,9 +91,11 @@ flowchart LR
 - The baseline repository (`pallets/click` `8.5.1` at `cf19179e8e2fd54c601378cec9e0d21bb12b6fb1`) is **never** modified:
   - `verify_repository()` performs only read-only Git inspections (`rev-parse`, `describe`, `status --porcelain`) and `tomllib` reads on `pyproject.toml`.
   - `verify_repository()` explicitly checks `git rev-parse --show-toplevel` against the resolved `repository.path` to prevent nested subdirectory misconfiguration.
-- `workspace.create_isolated_workspace()` creates per-task isolated copies inside a separate temporary workspace root (`CTF_WORKSPACE_ROOT` or OS temp):
-  - `git_clone` is preferred over `git worktree` because `git worktree` writes metadata inside `<source_repo>/.git/worktrees/`, whereas `git clone` leaves the source repository completely untouched.
-  - On Windows hosts where direct local `git clone` triggers MSYS2 `sh.exe` transport restrictions, `_clone_repo_readonly()` falls back cleanly to `git -C <source_repo> bundle create <temp_bundle> HEAD --all` + `git clone <temp_bundle>` + `git checkout --detach <base_commit>`.
+- `workspace.create_isolated_workspace()` creates per-task isolated clones inside a separate temporary workspace root (`CTF_WORKSPACE_ROOT` or OS temp):
+  - `validate_workspace_root()` rejects any workspace root located at or inside `source_repo` before any directory is created.
+  - Only `git_clone` (with `--no-hardlinks`) is supported; `directory_copy` and `git worktree` are disallowed so dirty/untracked files never transfer and `<source_repo>/.git` receives zero writes.
+  - On Windows hosts where direct local `git clone` triggers MSYS2 `sh.exe` transport restrictions, `_clone_repo_readonly()` falls back cleanly to `git -C <source_repo> bundle create <temp_bundle> HEAD --all` + `git clone --no-hardlinks <temp_bundle>`.
+  - Before yielding a workspace, `_checkout_and_verify_clone()` checks out detached `HEAD` at `base_commit`, validates the exact `HEAD` SHA, and asserts `git status --porcelain` is clean. Any failure removes the partial workspace directory before raising `WorkspaceError`.
   - Cleanup removes read-only `.git` object files safely across Python 3.11 (`onerror`) and Python 3.12+ (`onexc`).
 
 ### 2.5 Preserving Target Pytest Selection Configuration

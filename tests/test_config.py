@@ -68,6 +68,10 @@ def test_invalid_runtime_and_logging_config_validation() -> None:
     with pytest.raises(ConfigurationError):
         LoggingConfig(format="xml")  # type: ignore[arg-type]
 
+    with pytest.raises(ConfigurationError) as ws_err:
+        WorkspaceConfig(isolation_strategy="directory_copy")  # type: ignore[arg-type]
+    assert ws_err.value.code == "CONFIG_INVALID_WORKSPACE_STRATEGY"
+
     with pytest.raises(ConfigurationError):
         WorkspaceConfig(isolation_strategy="symlink")  # type: ignore[arg-type]
 

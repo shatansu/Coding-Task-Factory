@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import stat
 import sys
@@ -22,16 +23,20 @@ from task_factory.logging import log_event
 
 logger = get_logger("workspace")
 
+_SHA1_HEX_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SAFE_PREFIX_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
 
 @dataclass
 class TemporaryRepoWorkspace:
-    """Represents an isolated temporary copy/clone of the target repository."""
+    """Represents an isolated temporary Git clone of the target repository."""
 
     source_repo: Path
     workspace_dir: Path
     repo_dir: Path
     base_commit: str
-    strategy: WorkspaceStrategy
+    strategy: WorkspaceStrategy = "git_clone"
+    task_id: str | None = None
     cleanup_on_exit: bool = True
     cleaned_up: bool = False
 
@@ -51,6 +56,25 @@ class TemporaryRepoWorkspace:
         )
 
 
+def validate_workspace_root(source_repo: Path, workspace_root: Path) -> Path:
+    """Ensure `workspace_root` resolves cleanly outside `source_repo`."""
+    resolved_source = source_repo.expanduser().resolve()
+    resolved_root = workspace_root.expanduser().resolve()
+
+    if resolved_root == resolved_source or resolved_root.is_relative_to(resolved_source):
+        raise WorkspaceError(
+            f"Workspace root ({resolved_root}) must not be located inside the source "
+            f"repository ({resolved_source}).",
+            code="WORKSPACE_INSIDE_SOURCE_REPO",
+            details={
+                "source_repo": str(resolved_source),
+                "workspace_root": str(resolved_root),
+            },
+            hint="Configure a workspace root outside the original target repository.",
+        )
+    return resolved_root
+
+
 @contextmanager
 def create_isolated_workspace(
     source_repo: Path,
@@ -60,13 +84,32 @@ def create_isolated_workspace(
     strategy: WorkspaceStrategy = "git_clone",
     cleanup_on_exit: bool = True,
     prefix: str = "task-ws",
+    task_id: str | None = None,
     runner: CommandRunner | None = None,
 ) -> Iterator[TemporaryRepoWorkspace]:
-    """Create a temporary isolated copy/clone starting at `base_commit`.
+    """Create a temporary isolated `--no-hardlinks` Git clone at `base_commit`.
 
-    The original `source_repo` is treated strictly as read-only: using `git clone`
-    or `directory_copy` ensures zero writes to `source_repo/.git` or its worktree.
+    The original `source_repo` is treated strictly as read-only: it is never
+    modified, dirty/untracked files in `source_repo` are not transferred, and
+    the resulting workspace is verified to have detached `HEAD == base_commit`
+    and a clean working tree before being yielded.
     """
+    if strategy != "git_clone":
+        raise WorkspaceError(
+            f"Unsupported workspace strategy: {strategy!r}. Only 'git_clone' is supported.",
+            code="WORKSPACE_INVALID_STRATEGY",
+            details={"strategy": strategy},
+        )
+
+    cleaned_commit = base_commit.strip() if isinstance(base_commit, str) else ""
+    if not _SHA1_HEX_RE.match(cleaned_commit):
+        raise WorkspaceError(
+            f"base_commit must be a 40-character hexadecimal Git SHA-1 (got {base_commit!r}).",
+            code="WORKSPACE_INVALID_COMMIT",
+            details={"base_commit": base_commit},
+        )
+    normalized_commit = cleaned_commit.lower()
+
     resolved_source = source_repo.expanduser().resolve()
     if not resolved_source.is_dir():
         raise WorkspaceError(
@@ -75,12 +118,26 @@ def create_isolated_workspace(
             details={"source_repo": str(resolved_source)},
         )
 
-    root = (workspace_root or Path(tempfile.gettempdir())).expanduser().resolve()
+    cmd_runner = runner or CommandRunner()
+    git_check = cmd_runner.run_local(
+        ["git", "-C", str(resolved_source), "rev-parse", "--is-inside-work-tree"],
+        timeout=30,
+    )
+    if not git_check.succeeded or git_check.stdout.strip().lower() != "true":
+        raise WorkspaceError(
+            f"Source path is not a valid Git repository: {resolved_source}",
+            code="WORKSPACE_SOURCE_NOT_GIT",
+            details={"source_repo": str(resolved_source)},
+        )
+
+    raw_root = workspace_root if workspace_root is not None else Path(tempfile.gettempdir())
+    root = validate_workspace_root(resolved_source, raw_root)
     root.mkdir(parents=True, exist_ok=True)
-    ws_dir = Path(tempfile.mkdtemp(prefix=f"{prefix}-", dir=str(root)))
+
+    dir_prefix = _build_workspace_prefix(prefix, task_id)
+    ws_dir = Path(tempfile.mkdtemp(prefix=dir_prefix, dir=str(root)))
     repo_dir = ws_dir / "repo"
 
-    cmd_runner = runner or CommandRunner()
     log_event(
         logger,
         logging.INFO,
@@ -89,48 +146,21 @@ def create_isolated_workspace(
         source_repo=str(resolved_source),
         workspace_dir=str(ws_dir),
         strategy=strategy,
-        base_commit=base_commit,
+        base_commit=normalized_commit,
+        task_id=task_id,
     )
 
     try:
-        if strategy == "git_clone":
-            _clone_repo_readonly(cmd_runner, resolved_source, repo_dir, ws_dir)
-            checkout_res = cmd_runner.run_local(
-                ["git", "-C", str(repo_dir), "checkout", "--detach", "--quiet", base_commit],
-                timeout=60,
-            )
-            if not checkout_res.succeeded:
-                raise WorkspaceError(
-                    f"Failed to checkout base commit {base_commit} in temporary workspace: "
-                    f"{checkout_res.stderr.strip() or checkout_res.stdout.strip()}",
-                    code="WORKSPACE_CHECKOUT_FAILED",
-                    details={"base_commit": base_commit, "repo_dir": str(repo_dir)},
-                )
-            head_res = cmd_runner.run_local(
-                ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
-                timeout=30,
-            )
-            actual_head = head_res.stdout.strip().lower()
-            if not head_res.succeeded or actual_head != base_commit.lower():
-                raise WorkspaceError(
-                    f"Isolated workspace HEAD ({actual_head}) does not match {base_commit}.",
-                    code="WORKSPACE_COMMIT_MISMATCH",
-                    details={"expected": base_commit, "actual": actual_head},
-                )
-        elif strategy == "directory_copy":
-            shutil.copytree(resolved_source, repo_dir, symlinks=True)
-        else:
-            raise WorkspaceError(
-                f"Unsupported workspace strategy: {strategy!r}",
-                code="WORKSPACE_INVALID_STRATEGY",
-            )
+        _clone_repo_readonly(cmd_runner, resolved_source, repo_dir, ws_dir)
+        _checkout_and_verify_clone(cmd_runner, repo_dir, normalized_commit)
 
         workspace = TemporaryRepoWorkspace(
             source_repo=resolved_source,
             workspace_dir=ws_dir,
             repo_dir=repo_dir,
-            base_commit=base_commit.lower(),
+            base_commit=normalized_commit,
             strategy=strategy,
+            task_id=task_id,
             cleanup_on_exit=cleanup_on_exit,
         )
     except Exception:
@@ -144,16 +174,26 @@ def create_isolated_workspace(
             workspace.cleanup()
 
 
+def _build_workspace_prefix(prefix: str, task_id: str | None) -> str:
+    base = _SAFE_PREFIX_RE.sub("-", prefix).strip("-") or "task-ws"
+    if task_id:
+        safe_task = _SAFE_PREFIX_RE.sub("-", task_id).strip("-")
+        if safe_task:
+            return f"{base}-{safe_task}-"
+    return f"{base}-"
+
+
 def _clone_repo_readonly(
     cmd_runner: CommandRunner,
     source_repo: Path,
     repo_dir: Path,
     ws_dir: Path,
 ) -> None:
-    """Clone `source_repo` into `repo_dir` without modifying `source_repo`.
+    """Clone `source_repo` with `--no-hardlinks` without modifying `source_repo`.
 
-    Falls back to a temporary Git bundle when direct local `git clone` fails
-    due to MSYS2 `sh.exe` restrictions in sandboxed Windows environments.
+    Falls back to a temporary Git bundle + `--no-hardlinks` clone when direct
+    local `git clone` fails due to MSYS2 `sh.exe` restrictions in sandboxed
+    Windows environments.
     """
     clone_res = cmd_runner.run_local(
         ["git", "clone", "--no-hardlinks", "--quiet", str(source_repo), str(repo_dir)],
@@ -171,7 +211,7 @@ def _clone_repo_readonly(
         )
         if bundle_res.succeeded:
             bundle_clone_res = cmd_runner.run_local(
-                ["git", "clone", "--quiet", str(bundle_path), str(repo_dir)],
+                ["git", "clone", "--no-hardlinks", "--quiet", str(bundle_path), str(repo_dir)],
                 timeout=120,
             )
             if bundle_clone_res.succeeded:
@@ -188,6 +228,68 @@ def _clone_repo_readonly(
         code="WORKSPACE_CLONE_FAILED",
         details={"source_repo": str(source_repo), "repo_dir": str(repo_dir)},
     )
+
+
+def _checkout_and_verify_clone(
+    cmd_runner: CommandRunner,
+    repo_dir: Path,
+    expected_commit: str,
+) -> None:
+    """Checkout `expected_commit` and verify HEAD commit and working tree cleanliness."""
+    obj_type_res = cmd_runner.run_local(
+        ["git", "-C", str(repo_dir), "cat-file", "-t", expected_commit],
+        timeout=30,
+    )
+    if not obj_type_res.succeeded or obj_type_res.stdout.strip() != "commit":
+        raise WorkspaceError(
+            f"Base commit {expected_commit} is not an available commit in the cloned repository.",
+            code="WORKSPACE_CHECKOUT_FAILED",
+            details={
+                "base_commit": expected_commit,
+                "repo_dir": str(repo_dir),
+                "detail": obj_type_res.stderr.strip() or obj_type_res.stdout.strip(),
+            },
+        )
+
+    checkout_res = cmd_runner.run_local(
+        ["git", "-C", str(repo_dir), "checkout", "--detach", "--quiet", expected_commit],
+        timeout=60,
+    )
+    if not checkout_res.succeeded:
+        raise WorkspaceError(
+            f"Failed to checkout base commit {expected_commit} in temporary workspace: "
+            f"{checkout_res.stderr.strip() or checkout_res.stdout.strip()}",
+            code="WORKSPACE_CHECKOUT_FAILED",
+            details={"base_commit": expected_commit, "repo_dir": str(repo_dir)},
+        )
+
+    head_res = cmd_runner.run_local(
+        ["git", "-C", str(repo_dir), "rev-parse", "--verify", "HEAD"],
+        timeout=30,
+    )
+    actual_head = head_res.stdout.strip().lower()
+    if not head_res.succeeded or actual_head != expected_commit:
+        raise WorkspaceError(
+            f"Isolated workspace HEAD ({actual_head}) does not match {expected_commit}.",
+            code="WORKSPACE_COMMIT_MISMATCH",
+            details={"expected": expected_commit, "actual": actual_head},
+        )
+
+    status_res = cmd_runner.run_local(
+        ["git", "-C", str(repo_dir), "status", "--porcelain"],
+        timeout=30,
+    )
+    dirty_entries = [line for line in status_res.stdout.splitlines() if line.strip()]
+    if not status_res.succeeded or dirty_entries:
+        raise WorkspaceError(
+            "Isolated workspace working tree is not clean after checkout.",
+            code="WORKSPACE_DIRTY",
+            details={
+                "repo_dir": str(repo_dir),
+                "dirty_entries": dirty_entries,
+                "stderr": status_res.stderr.strip(),
+            },
+        )
 
 
 def _handle_remove_readonly(
