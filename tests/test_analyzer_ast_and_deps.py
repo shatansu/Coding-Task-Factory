@@ -99,6 +99,55 @@ def test_ast_analyzer_extracts_nested_async_signatures_and_handles_syntax_errors
     assert syms["_private_fn"].visibility == "private"
 
 
+def test_ast_analyzer_preserves_overloads_conditional_defs_and_unique_definition_ids(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "overload-repo"
+    pkg = repo / "src" / "ov"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "mod.py").write_text(
+        "import sys\n"
+        "import typing as t\n"
+        "from typing import overload\n\n"
+        "class Box:\n"
+        "    @t.overload\n"
+        "    def parse(self, raw: bytes) -> bytes: ...\n\n"
+        "    @overload\n"
+        "    def parse(self, raw: str) -> str: ...\n\n"
+        "    def parse(self, raw: bytes | str) -> bytes | str:\n"
+        "        return raw\n\n"
+        "if sys.platform == 'win32':\n"
+        "    def platform_encoding() -> str:\n"
+        "        return 'utf-8'\n"
+        "else:\n"
+        "    def platform_encoding() -> str:\n"
+        "        return 'ascii'\n",
+        encoding="utf-8",
+    )
+    _git_commit_all(repo)
+
+    scan = scan_repository(repo)
+    ast_res = analyze_python_sources(scan)
+    mod_syms = [s for s in ast_res.symbols if s.module_name == "ov.mod"]
+
+    # Must preserve all 3 `Box.parse` definitions + 2 conditional `platform_encoding` defs + `Box` = 6
+    assert len(mod_syms) == 6
+    def_ids = [s.definition_id for s in mod_syms]
+    assert len(set(def_ids)) == len(mod_syms)
+
+    parse_defs = [s for s in mod_syms if s.qualified_name == "Box.parse"]
+    assert len(parse_defs) == 3
+    assert {s.logical_symbol_id for s in parse_defs} == {"ov.mod:Box.parse"}
+    assert [s.definition_kind for s in parse_defs] == ["overload", "overload", "implementation"]
+    assert [s.is_overload for s in parse_defs] == [True, True, False]
+
+    plat_defs = [s for s in mod_syms if s.qualified_name == "platform_encoding"]
+    assert len(plat_defs) == 2
+    assert {s.logical_symbol_id for s in plat_defs} == {"ov.mod:platform_encoding"}
+    assert all(s.definition_kind == "implementation" for s in plat_defs)
+
+
 def test_dependency_analyzer_classifies_relative_external_cycles_and_unresolved(
     tmp_path: Path,
 ) -> None:

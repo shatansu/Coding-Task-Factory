@@ -471,6 +471,7 @@ def _emit_analysis_report(
     if json_mode:
         payload = {
             "ok": report.ok,
+            "status": report.status,
             "repository_id": profile.repository_id,
             "repository_name": profile.repository_name,
             "base_commit": profile.base_commit,
@@ -491,7 +492,8 @@ def _emit_analysis_report(
     print(f"Tracked Files:  {stats.total_tracked_files} (binary={stats.binary_files})", file=out)
     print(
         f"Source Code:    {stats.total_modules} modules, "
-        f"{stats.total_source_lines} lines, {stats.total_symbols} symbols",
+        f"{stats.total_source_lines} lines, {stats.total_symbols} definitions "
+        f"({stats.unique_logical_symbols_count} logical symbols)",
         file=out,
     )
     print(
@@ -519,4 +521,4 @@ def _emit_analysis_report(
     )
     print(f"Profile JSON:   {report.runtime.profile_path}", file=out)
     print(f"Summary MD:     {report.runtime.summary_path}", file=out)
-    print(f"Analysis Status:{' PASS' if report.ok else ' FAIL'}", file=out)
+    print(f"Analysis Status:{' ' + report.status.upper()}", file=out)

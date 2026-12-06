@@ -192,8 +192,10 @@ python -m task_factory analyze --output-dir artifacts/analysis --expected-commit
 ```
 
 This generates:
-- `artifacts/analysis/repository_profile.json` — deterministic, JSON-serializable Repository Intelligence Profile
+- `artifacts/analysis/repository_profile.json` — deterministic, JSON-serializable Repository Intelligence Profile (schema `2.1.0`), using repository-relative paths, unique symbol `definition_id`s alongside `logical_symbol_id`, explicit `analysis_status` (`complete` / `partial` / `failed`), and strict separation from non-deterministic runtime metadata
 - `artifacts/analysis/repository_summary.md` — concise human-readable codebase report with measured statistics
+
+> **Safety Guards**: Analysis refuses output directories inside the target repository (resolving symlinks) and disallows `use_isolated_workspace=false` when `allow_dirty=true` or the source checkout is not clean at `expected_base_commit`.
 
 ---
 

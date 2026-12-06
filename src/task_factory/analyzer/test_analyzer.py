@@ -10,6 +10,9 @@ from pathlib import Path
 from task_factory.analyzer.ast_analyzer import AstAnalysisResult
 from task_factory.analyzer.models import AnalysisIssue
 from task_factory.analyzer.models import FixtureInfo
+from task_factory.analyzer.models import MappingConfidence
+from task_factory.analyzer.models import MappingRelationship
+from task_factory.analyzer.models import MappingScope
 from task_factory.analyzer.models import ModuleAnalysis
 from task_factory.analyzer.models import SymbolInfo
 from task_factory.analyzer.models import TestCaseInfo
@@ -34,6 +37,7 @@ def analyze_tests(
     package_roots = {name.split(".")[0] for name in known_modules}
     package_exports = _build_package_export_index(ast_result.modules, known_modules)
     symbols_by_name = _build_symbol_name_index(ast_result.symbols)
+    symbols_by_mod_symbol = _build_mod_symbol_index(ast_result.symbols)
 
     test_files: list[TestFileAnalysis] = []
     conftest_files: list[str] = []
@@ -144,6 +148,7 @@ def analyze_tests(
                     extractor=extractor,
                     known_modules=known_modules,
                     symbols_by_name=symbols_by_name,
+                    symbols_by_mod_symbol=symbols_by_mod_symbol,
                 )
             )
 
@@ -174,8 +179,10 @@ def analyze_tests(
         preserved_pytest_config=preserved_pytest_config,
         collection_note=(
             "Static AST count covers test function/method definitions only. "
-            "Runtime parametrized expansions and repository deselections "
-            "(such as `addopts = -m 'not stress'`) are not statically expanded or executed."
+            "Runtime parametrized expansions, repository deselections "
+            "(such as `addopts = -m 'not stress'`), and runtime coverage are not executed. "
+            "Test-to-source mappings leave `test_functions` empty unless direct AST "
+            "references exist inside specific test function bodies."
         ),
     )
     return inventory, tuple(all_mappings), tuple(errors)
@@ -192,6 +199,8 @@ def _build_package_export_index(
             continue
         pkg_parts = mod.module_name.split(".")
         for imp in mod.imports:
+            if imp.is_type_checking_only or imp.scope != "module":
+                continue
             if imp.is_relative:
                 up = imp.level - 1
                 if up > len(pkg_parts):
@@ -215,6 +224,17 @@ def _build_symbol_name_index(symbols: tuple[SymbolInfo, ...]) -> dict[str, list[
     for sym in symbols:
         if not sym.is_nested:
             index.setdefault(sym.name, []).append(sym)
+    return index
+
+
+def _build_mod_symbol_index(
+    symbols: tuple[SymbolInfo, ...],
+) -> dict[tuple[str, str], list[SymbolInfo]]:
+    index: dict[tuple[str, str], list[SymbolInfo]] = {}
+    for sym in symbols:
+        index.setdefault((sym.module_name, sym.qualified_name), []).append(sym)
+        if sym.name != sym.qualified_name and not sym.is_nested and sym.parent_symbol is None:
+            index.setdefault((sym.module_name, sym.name), []).append(sym)
     return index
 
 
@@ -249,7 +269,7 @@ class _TestAstExtractor(ast.NodeVisitor):
         self.local_bindings: dict[str, tuple[str, str | None]] = {}
         # Tracks direct attribute references like `click.echo` -> {(module, symbol)}
         self.attribute_symbol_hits: dict[tuple[str, str | None], set[str]] = {}
-        # Tracks local imported symbol references per test function
+        # Tracks specific test_* functions where a source module/symbol is referenced in AST
         self.symbol_test_funcs: dict[tuple[str, str | None], set[str]] = {}
 
         self._current_class: str | None = None
@@ -267,9 +287,10 @@ class _TestAstExtractor(ast.NodeVisitor):
             top = alias.name.split(".")[0]
             if alias.name in self.known_modules or top in self.package_roots:
                 target_mod = alias.name if alias.name in self.known_modules else top
-                self.imported_source_modules.add(target_mod)
-                bound_name = alias.asname or top
-                self.local_bindings[bound_name] = (target_mod, None)
+                if target_mod in self.known_modules:
+                    self.imported_source_modules.add(target_mod)
+                    bound_name = alias.asname or top
+                    self.local_bindings[bound_name] = (target_mod, None)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         if not node.module or node.level > 0:
@@ -280,7 +301,8 @@ class _TestAstExtractor(ast.NodeVisitor):
 
         for alias in node.names:
             if alias.name == "*":
-                self.imported_source_modules.add(node.module)
+                if node.module in self.known_modules:
+                    self.imported_source_modules.add(node.module)
                 continue
             sub_candidate = f"{node.module}.{alias.name}"
             bound_name = alias.asname or alias.name
@@ -292,7 +314,7 @@ class _TestAstExtractor(ast.NodeVisitor):
                 self.imported_source_modules.add(orig_mod)
                 self.imported_source_symbols.add(f"{orig_mod}.{orig_sym}")
                 self.local_bindings[bound_name] = (orig_mod, orig_sym)
-            else:
+            elif node.module in self.known_modules:
                 self.imported_source_modules.add(node.module)
                 self.imported_source_symbols.add(f"{node.module}.{alias.name}")
                 self.local_bindings[bound_name] = (node.module, alias.name)
@@ -363,7 +385,7 @@ class _TestAstExtractor(ast.NodeVisitor):
             )
             return
 
-        # Still inspect helper functions for imported/referenced symbols
+        # Inspect non-test helper functions for file-level references without claiming per-test links
         self._inspect_test_body(node, test_qual=None)
 
     def _inspect_test_body(
@@ -393,7 +415,6 @@ class _TestAstExtractor(ast.NodeVisitor):
                 if base in self.local_bindings:
                     mod, sym = self.local_bindings[base]
                     if sym is None:
-                        # Module or package attribute access, e.g., `click.echo` or `click.core.Command`
                         if (mod, child.attr) in self.package_exports:
                             orig_mod, orig_sym = self.package_exports[(mod, child.attr)]
                             refs.add(f"{orig_mod}.{orig_sym}")
@@ -415,7 +436,6 @@ class _TestAstExtractor(ast.NodeVisitor):
                                     test_qual
                                 )
                         else:
-                            # Check if child.attr is defined directly on `mod`
                             matching = [
                                 s
                                 for s in self.symbols_by_name.get(child.attr, [])
@@ -440,20 +460,31 @@ def _build_file_mappings(
     extractor: _TestAstExtractor,
     known_modules: dict[str, ModuleAnalysis],
     symbols_by_name: dict[str, list[SymbolInfo]],
+    symbols_by_mod_symbol: dict[tuple[str, str], list[SymbolInfo]],
 ) -> list[TestToSourceMapping]:
-    mappings_by_key: dict[tuple[str, str | None], tuple[str, str, set[str]]] = {}
-    all_test_names = [tc.qualified_name for tc in test_analysis.test_functions]
+    # key -> [confidence, relationship_type, evidence_set]
+    mappings_by_key: dict[
+        tuple[str, str | None],
+        tuple[MappingConfidence, MappingRelationship, set[str]],
+    ] = {}
 
-    # 1. Direct imports bound to symbols/modules
+    # 1. File-level extracted imports bound to source symbols/modules
     for mod, sym in extractor.local_bindings.values():
+        if mod not in known_modules:
+            continue
         key = (mod, sym)
         ev_label = (
-            f"direct_import:{mod}.{sym}" if sym else f"module_import:{mod}"
+            f"file_import:{mod}.{sym}" if sym else f"file_module_import:{mod}"
         )
-        mappings_by_key[key] = ("high", "extracted_import", {ev_label})
+        if key in mappings_by_key:
+            mappings_by_key[key][2].add(ev_label)
+        else:
+            mappings_by_key[key] = ("high", "extracted_import", {ev_label})
 
     # 2. Attribute access references like `click.echo`
     for (mod, sym), access_labels in extractor.attribute_symbol_hits.items():
+        if mod not in known_modules:
+            continue
         key = (mod, sym)
         ev = {f"attribute_access:{lbl}" for lbl in access_labels}
         if key in mappings_by_key:
@@ -461,7 +492,7 @@ def _build_file_mappings(
         else:
             mappings_by_key[key] = ("medium", "inferred_reference", ev)
 
-    # 3. Filename-based heuristic (`test_formatting.py` -> `click.formatting`, `test_Choice.py` -> `Choice`)
+    # 3. Filename-based naming heuristic (`test_formatting.py`, `test_Choice.py`)
     stem = Path(test_analysis.path).stem
     match = _TEST_STEM_RE.match(stem)
     if match:
@@ -477,7 +508,6 @@ def _build_file_mappings(
                     else:
                         mappings_by_key[key] = ("low", "inferred_naming", {ev_str})
 
-            # Also match symbol-named test files (e.g., `test_Choice.py` -> `Choice`)
             for sym_name, syms in symbols_by_name.items():
                 if sym_name.lower() == target_token:
                     for sym in syms:
@@ -494,17 +524,34 @@ def _build_file_mappings(
         key=lambda item: (item[0][0], item[0][1] or ""),
     ):
         matched_tests = sorted(extractor.symbol_test_funcs.get((mod, sym), ()))
-        if not matched_tests:
-            matched_tests = all_test_names
+        ev_set = set(evidence)
+        if matched_tests:
+            scope: MappingScope = "function"
+            for fn_name in matched_tests:
+                ev_set.add(f"function_reference:{fn_name}")
+        elif rel_type == "inferred_naming":
+            scope = "naming"
+        else:
+            scope = "file"
+
+        matching_defs = (
+            symbols_by_mod_symbol.get((mod, sym), []) if sym is not None else []
+        )
+        logical_id = matching_defs[0].logical_symbol_id if matching_defs else None
+        target_def_ids = tuple(sorted(s.definition_id for s in matching_defs))
+
         results.append(
             TestToSourceMapping(
                 source_module=mod,
                 source_symbol=sym,
+                logical_symbol_id=logical_id,
+                target_definition_ids=target_def_ids,
                 test_file=test_analysis.path,
                 test_functions=tuple(matched_tests),
-                confidence=confidence,  # type: ignore[arg-type]
-                relationship_type=rel_type,  # type: ignore[arg-type]
-                evidence=tuple(sorted(evidence)),
+                mapping_scope=scope,
+                confidence=confidence,
+                relationship_type=rel_type,
+                evidence=tuple(sorted(ev_set)),
             )
         )
     return results

@@ -11,6 +11,7 @@ from pathlib import Path
 from task_factory.analyzer.ast_analyzer import AstAnalysisResult
 from task_factory.analyzer.models import AnalysisIssue
 from task_factory.analyzer.models import AnalysisStatistics
+from task_factory.analyzer.models import AnalysisStatus
 from task_factory.analyzer.models import DependencyGraph
 from task_factory.analyzer.models import DocumentationInventory
 from task_factory.analyzer.models import PublicApiInventory
@@ -26,7 +27,7 @@ DEFAULT_LIMITATIONS: tuple[str, ...] = (
     "Dynamic runtime imports (importlib), monkeypatching, and metaclass-generated methods are not resolved.",
     "Dynamic __all__ mutations or runtime-constructed exports cannot be statically enumerated.",
     "Static test counts represent test function/method definitions, not runtime parametrized cases or pytest deselections.",
-    "Test-to-source mappings combine extracted import evidence with best-effort symbol/filename heuristics rather than runtime coverage.",
+    "Test-to-source mappings reflect static AST import/reference/naming evidence, not runtime test coverage; test_functions is empty when no function-level AST evidence exists.",
 )
 
 
@@ -55,6 +56,9 @@ def build_repository_profile(
     internal_edges = sum(
         1 for e in dependency_graph.edges if e.import_kind in {"internal", "relative"}
     )
+    unique_logical_symbols = len({s.logical_symbol_id for s in ast_result.symbols})
+    overload_defs = sum(1 for s in ast_result.symbols if s.is_overload)
+    impl_defs = len(ast_result.symbols) - overload_defs
 
     stats = AnalysisStatistics(
         total_tracked_files=len(scan_result.files),
@@ -64,6 +68,9 @@ def build_repository_profile(
         total_source_lines=total_source_lines,
         total_modules=len(ast_result.modules),
         total_symbols=len(ast_result.symbols),
+        unique_logical_symbols_count=unique_logical_symbols,
+        overload_definitions_count=overload_defs,
+        implementation_definitions_count=impl_defs,
         classes_count=sym_counts.get("class", 0),
         functions_count=sym_counts.get("function", 0),
         async_functions_count=sym_counts.get("async_function", 0),
@@ -91,8 +98,18 @@ def build_repository_profile(
         sorted(errors, key=lambda e: (e.code, e.path or "", e.line or 0, e.message))
     )
 
+    valid_source_modules = sum(1 for m in ast_result.modules if m.syntax_error is None)
+    status = _determine_analysis_status(
+        total_tracked_files=stats.total_tracked_files,
+        total_source_modules=stats.total_modules,
+        valid_source_modules=valid_source_modules,
+        errors=sorted_errors,
+        warnings=sorted_warnings,
+    )
+
     return RepositoryProfile(
         schema_version=SCHEMA_VERSION,
+        analysis_status=status,
         repository_id=repo_id,
         repository_name=repo_name,
         base_commit=base_commit.lower(),
@@ -112,6 +129,24 @@ def build_repository_profile(
     )
 
 
+def _determine_analysis_status(
+    *,
+    total_tracked_files: int,
+    total_source_modules: int,
+    valid_source_modules: int,
+    errors: tuple[AnalysisIssue, ...],
+    warnings: tuple[AnalysisIssue, ...],
+) -> AnalysisStatus:
+    if total_tracked_files == 0 or total_source_modules == 0 or valid_source_modules == 0:
+        return "failed"
+    non_fatal_parse_warnings = any(
+        w.code in {"PYPROJECT_PARSE_ERROR"} for w in warnings
+    )
+    if errors or non_fatal_parse_warnings:
+        return "partial"
+    return "complete"
+
+
 def render_repository_summary_markdown(profile: RepositoryProfile) -> str:
     """Render a concise human-readable Markdown summary from measured profile stats."""
     meta = profile.metadata
@@ -120,6 +155,7 @@ def render_repository_summary_markdown(profile: RepositoryProfile) -> str:
         f"# Repository Intelligence Summary: `{profile.repository_name}`",
         "",
         f"- **Schema Version**: `{profile.schema_version}`",
+        f"- **Analysis Status**: `{profile.analysis_status}`",
         f"- **Repository ID**: `{profile.repository_id}`",
         f"- **Base Commit**: `{profile.base_commit}`",
         f"- **Version**: `{meta.package_version or 'unavailable'}`",
@@ -146,7 +182,10 @@ def render_repository_summary_markdown(profile: RepositoryProfile) -> str:
             "## Python Source & Symbol Inventory",
             "",
             f"- **Source modules analyzed**: {stats.total_modules} ({stats.total_source_lines} lines)",
-            f"- **Total extracted symbols**: {stats.total_symbols}",
+            f"- **Total extracted definitions**: {stats.total_symbols} "
+            f"(unique logical symbols: {stats.unique_logical_symbols_count}, "
+            f"overloads: {stats.overload_definitions_count}, "
+            f"implementations: {stats.implementation_definitions_count})",
             f"  - Classes: {stats.classes_count}",
             f"  - Module/nested functions: {stats.functions_count}",
             f"  - Async functions: {stats.async_functions_count}",
@@ -195,9 +234,10 @@ def render_repository_summary_markdown(profile: RepositoryProfile) -> str:
             "",
             "## Public API Surface",
             "",
-            f"- **Explicitly exported APIs** (`__all__` or package re-exports): "
+            f"- **Explicitly exported APIs** (`__all__` or explicit re-export aliases): "
             f"{stats.explicit_public_api_count}",
-            f"- **Inferred public definitions**: {stats.inferred_public_api_count}",
+            f"- **Inferred public APIs** (unaliased package imports & public definitions): "
+            f"{stats.inferred_public_api_count}",
             f"- **Dynamic/unresolved export declarations**: "
             f"{len(profile.public_api.unresolved_dynamic_exports)}",
             "",

@@ -8,7 +8,7 @@ from dataclasses import field
 from typing import Any
 from typing import Literal
 
-SCHEMA_VERSION = "2.0.0"
+SCHEMA_VERSION = "2.1.0"
 
 FileCategory = Literal[
     "source",
@@ -21,6 +21,7 @@ FileCategory = Literal[
     "other",
 ]
 SymbolKind = Literal["class", "function", "async_function", "method", "async_method"]
+DefinitionKind = Literal["overload", "implementation"]
 Visibility = Literal["public", "private"]
 ParameterKind = Literal[
     "positional_only",
@@ -30,27 +31,34 @@ ParameterKind = Literal[
     "var_keyword",
 ]
 ImportKind = Literal["internal", "external", "stdlib", "relative", "unresolved"]
+ImportScope = Literal["module", "class", "function"]
 MappingConfidence = Literal["high", "medium", "low"]
 MappingRelationship = Literal[
     "extracted_import",
     "inferred_reference",
     "inferred_naming",
 ]
+MappingScope = Literal["function", "file", "naming"]
 ExposureType = Literal[
     "explicit_all",
     "package_reexport",
+    "inferred_package_import",
     "public_definition",
     "doc_referenced",
 ]
 ProjectLayout = Literal["src_layout", "flat_layout", "mixed", "unknown"]
 IssueSeverity = Literal["warning", "error"]
+AnalysisStatus = Literal["complete", "partial", "failed"]
 
 
 def _serialize(value: Any) -> Any:
     if hasattr(value, "to_dict"):
         return value.to_dict()
     if isinstance(value, dict):
-        return {str(k): _serialize(v) for k, v in sorted(value.items(), key=lambda item: str(item[0]))}
+        return {
+            str(k): _serialize(v)
+            for k, v in sorted(value.items(), key=lambda item: str(item[0]))
+        }
     if isinstance(value, (tuple, list)):
         return [_serialize(item) for item in value]
     return value
@@ -132,14 +140,18 @@ class ParameterInfo:
 class SymbolInfo:
     """Extracted AST definition for a class, function, async function, or method."""
 
-    symbol_id: str
+    definition_id: str
+    logical_symbol_id: str
     name: str
     qualified_name: str
     kind: SymbolKind
+    definition_kind: DefinitionKind
+    is_overload: bool
     module_name: str
     path: str
     start_line: int
     end_line: int
+    col_offset: int
     visibility: Visibility
     parent_symbol: str | None
     is_nested: bool
@@ -164,6 +176,7 @@ class ImportStatement:
     level: int
     is_relative: bool
     is_type_checking_only: bool
+    scope: ImportScope
     line: int
 
     def to_dict(self) -> dict[str, Any]:
@@ -332,12 +345,15 @@ class TestInventory:
 
 @dataclass(frozen=True)
 class TestToSourceMapping:
-    """Best-effort traceable mapping between a source module/symbol and a test file."""
+    """Traceable static mapping between a source module/symbol and a test file."""
 
     source_module: str
     source_symbol: str | None
+    logical_symbol_id: str | None
+    target_definition_ids: tuple[str, ...]
     test_file: str
     test_functions: tuple[str, ...]
+    mapping_scope: MappingScope
     confidence: MappingConfidence
     relationship_type: MappingRelationship
     evidence: tuple[str, ...]
@@ -425,6 +441,8 @@ class PublicApiEntry:
 
     name: str
     qualified_name: str
+    logical_symbol_id: str | None
+    definition_ids: tuple[str, ...]
     module_name: str
     source_path: str
     symbol_kind: Literal[
@@ -470,6 +488,9 @@ class AnalysisStatistics:
     total_source_lines: int
     total_modules: int
     total_symbols: int
+    unique_logical_symbols_count: int
+    overload_definitions_count: int
+    implementation_definitions_count: int
     classes_count: int
     functions_count: int
     async_functions_count: int
@@ -497,6 +518,7 @@ class RepositoryProfile:
     """Deterministic, JSON-serializable Repository Intelligence Profile."""
 
     schema_version: str
+    analysis_status: AnalysisStatus
     repository_id: str
     repository_name: str
     base_commit: str
@@ -540,11 +562,13 @@ class AnalysisExecutionReport:
 
     profile: RepositoryProfile
     runtime: AnalysisRunMetadata
+    status: AnalysisStatus = "complete"
     ok: bool = field(default=True)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "ok": self.ok,
+            "status": self.status,
             "profile": self.profile.to_dict(),
             "runtime_metadata": self.runtime.to_dict(),
         }

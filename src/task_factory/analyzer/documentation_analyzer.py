@@ -1,4 +1,4 @@
-"""Bounded static documentation analyzer for Markdown, reST, READMEs, and examples."""
+"""Bounded static documentation analyzer for Markdown, MyST, reST, READMEs, and examples."""
 
 from __future__ import annotations
 
@@ -15,14 +15,14 @@ from task_factory.analyzer.scanner import RepositoryScanResult
 from task_factory.config import AnalyzerConfig
 
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
-_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})\s*([A-Za-z0-9_+.-]*)\s*$")
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})\s*(.*)$")
+_MYST_DIRECTIVE_INFO_RE = re.compile(r"^\{([A-Za-z0-9_.:-]+)\}(?:\s+(.*))?$")
 _RST_DIRECTIVE_API_RE = re.compile(
     r"^\.\.\s+(?:auto(?:function|class|method|data|exception|attribute)|currentmodule)::\s+([A-Za-z_][A-Za-z0-9_.]*)"
 )
 _MYST_ROLE_API_RE = re.compile(
     r"\{(?:func|class|meth|exc|data|attr|mod|currentmodule)\}`~?([A-Za-z_][A-Za-z0-9_.]*)`"
 )
-_MYST_CURRENTMODULE_RE = re.compile(r"```\{currentmodule\}\s*([A-Za-z_][A-Za-z0-9_.]*)")
 _BACKTICK_TOKEN_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_.]*(?:\(\))?)`")
 _RST_CODE_BLOCK_RE = re.compile(r"^\.\.\s+code-block::\s*([A-Za-z0-9_+.-]+)?\s*$")
 
@@ -46,7 +46,6 @@ def analyze_documentation(
             or (f.category == "example" and f.language in {"markdown", "rst", "text"})
         )
     ]
-    # Deterministic priority: root README -> docs/api* -> other docs/ -> examples READMEs
     doc_candidates.sort(key=lambda f: (_doc_priority(f.path), f.path))
 
     omitted: list[str] = []
@@ -110,6 +109,13 @@ def _build_known_symbol_lookup(ast_result: AstAnalysisResult) -> set[str]:
     return names
 
 
+def _is_closing_fence(stripped: str, fence_marker: str) -> bool:
+    if not fence_marker:
+        return False
+    ch = fence_marker[0]
+    return len(stripped) >= len(fence_marker) and stripped.strip(ch) == ""
+
+
 def _analyze_single_document(
     *,
     rel_path: str,
@@ -122,7 +128,9 @@ def _analyze_single_document(
 ) -> DocumentAnalysis:
     lines = text.splitlines()
     doc_type = _classify_doc_type(rel_path)
-    doc_format = "markdown" if language == "markdown" else ("rst" if language == "rst" else "plaintext")
+    doc_format = (
+        "markdown" if language == "markdown" else ("rst" if language == "rst" else "plaintext")
+    )
 
     headings: list[DocHeading] = []
     code_examples: list[DocCodeExample] = []
@@ -133,11 +141,12 @@ def _analyze_single_document(
 
     in_fence = False
     fence_marker = ""
-    fence_lang: str | None = None
+    fence_info = ""
     fence_start = 0
     fence_lines: list[str] = []
 
     current_heading: str | None = None
+    current_module_ctx: str | None = None
     para_lines: list[str] = []
     para_start = 1
 
@@ -168,6 +177,72 @@ def _analyze_single_document(
             )
         )
 
+    def add_code_example(lang: str | None, start_ln: int, raw_code: str) -> None:
+        nonlocal truncated
+        if not raw_code.strip():
+            return
+        if len(code_examples) < max_examples:
+            capped = raw_code[:max_excerpt_chars].rstrip()
+            code_refs = _extract_symbols_from_text(raw_code, known_symbols)
+            referenced_syms.update(code_refs)
+            code_examples.append(
+                DocCodeExample(
+                    language=lang,
+                    line=start_ln,
+                    snippet=capped,
+                    referenced_symbols=tuple(sorted(code_refs)),
+                )
+            )
+        else:
+            truncated = True
+
+    def handle_closed_fence() -> None:
+        nonlocal current_module_ctx
+        snippet_body = "\n".join(fence_lines)
+        myst_match = _MYST_DIRECTIVE_INFO_RE.match(fence_info)
+
+        if myst_match:
+            dir_name = myst_match.group(1).lower()
+            dir_arg = (myst_match.group(2) or "").strip()
+
+            if dir_name == "currentmodule":
+                mod_name = dir_arg or next(
+                    (ln.strip() for ln in fence_lines if ln.strip() and not ln.strip().startswith(":")),
+                    "",
+                )
+                if mod_name:
+                    current_module_ctx = mod_name
+                    api_refs.add(mod_name)
+                return
+
+            if dir_name == "eval-rst":
+                _parse_rst_block_contents(
+                    fence_lines,
+                    base_line=fence_start + 1,
+                    current_module=current_module_ctx,
+                    api_refs=api_refs,
+                    add_code_example=add_code_example,
+                )
+                return
+
+            if dir_name in {"code-block", "sourcecode"}:
+                add_code_example(dir_arg or None, fence_start, snippet_body)
+                return
+
+            # Other MyST directives (contents, toctree, note, warning, tabs, etc.)
+            # must not be misclassified as code examples.
+            for body_ln in fence_lines:
+                for role_m in _MYST_ROLE_API_RE.finditer(body_ln):
+                    api_refs.add(role_m.group(1))
+                for bt_m in _BACKTICK_TOKEN_RE.finditer(body_ln):
+                    tok = bt_m.group(1).removesuffix("()")
+                    if tok in known_symbols:
+                        referenced_syms.add(tok)
+            return
+
+        lang_token = fence_info.split(None, 1)[0] if fence_info else None
+        add_code_example(lang_token, fence_start, snippet_body)
+
     idx = 0
     while idx < len(lines):
         line_no = idx + 1
@@ -175,50 +250,25 @@ def _analyze_single_document(
         stripped = line.strip()
 
         if in_fence:
-            if stripped.startswith(fence_marker) and stripped.strip(fence_marker[0]) == "":
+            if _is_closing_fence(stripped, fence_marker):
                 in_fence = False
-                snippet_body = "\n".join(fence_lines)
-                if fence_lang and fence_lang.startswith("{eval-rst}"):
-                    for rst_ln in fence_lines:
-                        m_rst = _RST_DIRECTIVE_API_RE.match(rst_ln.strip())
-                        if m_rst:
-                            api_refs.add(m_rst.group(1))
-                elif fence_lang and fence_lang.startswith("{currentmodule}"):
-                    pass
-                elif snippet_body.strip():
-                    if len(code_examples) < max_examples:
-                        capped = snippet_body[:max_excerpt_chars].rstrip()
-                        code_refs = _extract_symbols_from_text(snippet_body, known_symbols)
-                        referenced_syms.update(code_refs)
-                        code_examples.append(
-                            DocCodeExample(
-                                language=fence_lang or None,
-                                line=fence_start,
-                                snippet=capped,
-                                referenced_symbols=tuple(sorted(code_refs)),
-                            )
-                        )
-                    else:
-                        truncated = True
+                handle_closed_fence()
                 fence_lines.clear()
+                fence_marker = ""
+                fence_info = ""
                 idx += 1
                 continue
             fence_lines.append(line)
             idx += 1
             continue
 
-        # Check MyST `{currentmodule} pkg`
-        m_cm = _MYST_CURRENTMODULE_RE.match(stripped)
-        if m_cm:
-            api_refs.add(m_cm.group(1))
-
-        # Check fenced code block start
+        # Check fenced code block or MyST directive fence start
         m_fence = _FENCE_OPEN_RE.match(stripped)
         if m_fence:
             flush_paragraph(line_no - 1)
             in_fence = True
             fence_marker = m_fence.group(1)
-            fence_lang = m_fence.group(2) or None
+            fence_info = m_fence.group(2).strip()
             fence_start = line_no
             fence_lines = []
             idx += 1
@@ -254,7 +304,16 @@ def _analyze_single_document(
         # Direct RST API directive outside eval-rst fences
         m_rst_dir = _RST_DIRECTIVE_API_RE.match(stripped)
         if m_rst_dir:
-            api_refs.add(m_rst_dir.group(1))
+            target_ref = m_rst_dir.group(1)
+            if stripped.startswith(".. currentmodule::"):
+                current_module_ctx = target_ref
+                api_refs.add(target_ref)
+            else:
+                api_refs.add(target_ref)
+                if current_module_ctx and "." not in target_ref:
+                    api_refs.add(f"{current_module_ctx}.{target_ref}")
+            idx += 1
+            continue
 
         # RST `.. code-block:: python`
         m_rst_code = _RST_CODE_BLOCK_RE.match(stripped)
@@ -267,18 +326,7 @@ def _analyze_single_document(
                 if lines[j].strip():
                     block_lines.append(lines[j].lstrip())
                 j += 1
-            if block_lines and len(code_examples) < max_examples:
-                raw_block = "\n".join(block_lines)
-                code_refs = _extract_symbols_from_text(raw_block, known_symbols)
-                referenced_syms.update(code_refs)
-                code_examples.append(
-                    DocCodeExample(
-                        language=lang,
-                        line=line_no,
-                        snippet=raw_block[:max_excerpt_chars].rstrip(),
-                        referenced_symbols=tuple(sorted(code_refs)),
-                    )
-                )
+            add_code_example(lang, line_no, "\n".join(block_lines))
             idx = j
             continue
 
@@ -314,6 +362,49 @@ def _analyze_single_document(
         excerpts=tuple(excerpts),
         truncated=truncated,
     )
+
+
+def _parse_rst_block_contents(
+    rst_lines: list[str],
+    *,
+    base_line: int,
+    current_module: str | None,
+    api_refs: set[str],
+    add_code_example,
+) -> None:
+    mod_ctx = current_module
+    idx = 0
+    while idx < len(rst_lines):
+        stripped = rst_lines[idx].strip()
+        m_rst = _RST_DIRECTIVE_API_RE.match(stripped)
+        if m_rst:
+            ref = m_rst.group(1)
+            if stripped.startswith(".. currentmodule::"):
+                mod_ctx = ref
+                api_refs.add(ref)
+            else:
+                api_refs.add(ref)
+                if mod_ctx and "." not in ref:
+                    api_refs.add(f"{mod_ctx}.{ref}")
+            idx += 1
+            continue
+
+        m_code = _RST_CODE_BLOCK_RE.match(stripped)
+        if m_code:
+            lang = m_code.group(1) or "python"
+            block_lines: list[str] = []
+            j = idx + 1
+            while j < len(rst_lines) and (
+                not rst_lines[j].strip() or rst_lines[j].startswith(("   ", "\t"))
+            ):
+                if rst_lines[j].strip():
+                    block_lines.append(rst_lines[j].lstrip())
+                j += 1
+            add_code_example(lang, base_line + idx, "\n".join(block_lines))
+            idx = j
+            continue
+
+        idx += 1
 
 
 def _classify_doc_type(rel_path: str) -> str:

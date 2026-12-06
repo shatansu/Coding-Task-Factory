@@ -109,8 +109,10 @@ def analyze_metadata(
             license_text = first_line[:120]
 
     pytest_snapshot = inspect_pytest_config(repo_dir)
-    pytest_dict = pytest_snapshot.to_dict() if pytest_snapshot is not None else None
-    if pytest_dict is None:
+    if pytest_snapshot is not None:
+        pytest_dict = pytest_snapshot.to_dict()
+        pytest_dict["config_file"] = _to_repo_relative_posix(pytest_snapshot.config_file, repo_dir)
+    else:
         pytest_dict = _fallback_ini_pytest(scan_result)
 
     if package_name is None:
@@ -149,6 +151,15 @@ def analyze_metadata(
         unavailable_fields=tuple(sorted(dict.fromkeys(unavailable))),
     )
     return metadata, tuple(warnings)
+
+
+def _to_repo_relative_posix(path: Path, repo_dir: Path) -> str:
+    resolved_repo = repo_dir.expanduser().resolve()
+    resolved_path = path.expanduser().resolve()
+    try:
+        return resolved_path.relative_to(resolved_repo).as_posix()
+    except ValueError:
+        return path.name
 
 
 def _opt_str(value: Any) -> str | None:

@@ -12,6 +12,7 @@ from task_factory.analyzer.models import AnalysisExecutionReport
 from task_factory.analyzer.models import AnalysisIssue
 from task_factory.analyzer.models import AnalysisRunMetadata
 from task_factory.analyzer.models import AnalysisStatistics
+from task_factory.analyzer.models import AnalysisStatus
 from task_factory.analyzer.models import DependencyGraph
 from task_factory.analyzer.models import DocumentationInventory
 from task_factory.analyzer.models import ModuleAnalysis
@@ -24,6 +25,7 @@ from task_factory.analyzer.models import TestInventory
 from task_factory.analyzer.models import TestToSourceMapping
 from task_factory.analyzer.models import TrackedFileInfo
 from task_factory.analyzer.orchestrator import run_repository_analysis
+from task_factory.analyzer.orchestrator import validate_analysis_output_dir
 from task_factory.analyzer.profile_builder import build_repository_profile
 from task_factory.analyzer.profile_builder import render_repository_summary_markdown
 from task_factory.analyzer.profile_builder import write_profile_artifacts
@@ -37,6 +39,7 @@ __all__ = [
     "AnalysisIssue",
     "AnalysisRunMetadata",
     "AnalysisStatistics",
+    "AnalysisStatus",
     "AstAnalysisResult",
     "DependencyGraph",
     "DocumentationInventory",
@@ -59,5 +62,6 @@ __all__ = [
     "render_repository_summary_markdown",
     "run_repository_analysis",
     "scan_repository",
+    "validate_analysis_output_dir",
     "write_profile_artifacts",
 ]

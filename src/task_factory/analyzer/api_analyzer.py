@@ -14,16 +14,16 @@ def analyze_public_api(
     ast_result: AstAnalysisResult,
     documentation: DocumentationInventory,
 ) -> PublicApiInventory:
-    """Identify explicit exports (`__all__`, package re-exports) vs inferred public APIs."""
+    """Identify explicit exports (`__all__`, explicit re-export aliases) vs inferred APIs."""
     modules_by_name = {m.module_name: m for m in ast_result.modules}
 
-    # Index symbols per `(module_name, qualified_name)` and `(module_name, name)`
-    symbols_by_mod_qual: dict[tuple[str, str], SymbolInfo] = {}
-    symbols_by_mod_name: dict[tuple[str, str], SymbolInfo] = {}
+    # Preserve EVERY definition (overloads and conditional definitions) per symbol key.
+    symbols_by_mod_qual: dict[tuple[str, str], list[SymbolInfo]] = {}
+    symbols_by_mod_name: dict[tuple[str, str], list[SymbolInfo]] = {}
     for sym in ast_result.symbols:
-        symbols_by_mod_qual[(sym.module_name, sym.qualified_name)] = sym
+        symbols_by_mod_qual.setdefault((sym.module_name, sym.qualified_name), []).append(sym)
         if not sym.is_nested and sym.parent_symbol is None:
-            symbols_by_mod_name[(sym.module_name, sym.name)] = sym
+            symbols_by_mod_name.setdefault((sym.module_name, sym.name), []).append(sym)
 
     doc_refs_by_name = _index_doc_references(documentation)
     unresolved_dynamic: set[str] = set()
@@ -42,6 +42,7 @@ def analyze_public_api(
         is_explicit: bool,
         exported_from: str | None,
         evidence_item: str,
+        matching_defs: list[SymbolInfo],
     ) -> None:
         key = (module_name, qualified_name)
         doc_hits = sorted(
@@ -49,10 +50,19 @@ def analyze_public_api(
             | doc_refs_by_name.get(qualified_name, set())
             | doc_refs_by_name.get(f"{module_name}.{qualified_name}", set())
         )
+        def_ids = {s.definition_id for s in matching_defs}
+        logical_id = (
+            matching_defs[0].logical_symbol_id
+            if matching_defs
+            else None
+        )
+
         if key not in merged:
             merged[key] = {
                 "name": name,
                 "qualified_name": qualified_name,
+                "logical_symbol_id": logical_id,
+                "definition_ids": set(def_ids),
                 "module_name": module_name,
                 "source_path": source_path,
                 "symbol_kind": symbol_kind,
@@ -65,10 +75,21 @@ def analyze_public_api(
             return
 
         rec = merged[key]
-        # Explicit exports take precedence over inferred exposure_type.
+        cast_defs = rec["definition_ids"]
+        assert isinstance(cast_defs, set)
+        cast_defs.update(def_ids)
+        if rec["logical_symbol_id"] is None and logical_id is not None:
+            rec["logical_symbol_id"] = logical_id
+
+        # Explicit exports take precedence over inferred exposure types.
         if is_explicit and not rec["is_explicitly_exported"]:
             rec["exposure_type"] = exposure_type
             rec["is_explicitly_exported"] = True
+        elif not is_explicit and not rec["is_explicitly_exported"]:
+            # Prefer inferred_package_import over plain public_definition if seen in __init__.py
+            if exposure_type == "inferred_package_import":
+                rec["exposure_type"] = exposure_type
+
         if exported_from:
             cast_exp = rec["exported_from"]
             assert isinstance(cast_exp, set)
@@ -87,37 +108,40 @@ def analyze_public_api(
         if mod.all_exports is None:
             continue
         for export_name in mod.all_exports:
-            sym = symbols_by_mod_name.get((mod.module_name, export_name))
-            if sym is not None:
+            defs = symbols_by_mod_name.get((mod.module_name, export_name), [])
+            rep = _pick_representative_def(defs)
+            if rep is not None:
                 register_entry(
                     name=export_name,
-                    qualified_name=sym.qualified_name,
-                    module_name=sym.module_name,
-                    source_path=sym.path,
-                    symbol_kind=sym.kind,
+                    qualified_name=rep.qualified_name,
+                    module_name=rep.module_name,
+                    source_path=rep.path,
+                    symbol_kind=rep.kind,
                     exposure_type="explicit_all",
                     is_explicit=True,
                     exported_from=mod.module_name,
                     evidence_item=f"__all__:{mod.module_name}",
+                    matching_defs=defs,
                 )
             else:
                 target = _resolve_reexport_in_module(mod, export_name, modules_by_name)
                 if target is not None:
                     t_mod, t_name = target
-                    t_sym = symbols_by_mod_name.get((t_mod, t_name))
+                    t_defs = symbols_by_mod_name.get((t_mod, t_name), [])
+                    t_rep = _pick_representative_def(t_defs)
                     register_entry(
                         name=export_name,
-                        qualified_name=t_sym.qualified_name if t_sym else t_name,
+                        qualified_name=t_rep.qualified_name if t_rep else t_name,
                         module_name=t_mod,
-                        source_path=t_sym.path if t_sym else modules_by_name[t_mod].path,
-                        symbol_kind=t_sym.kind if t_sym else "reexport",
+                        source_path=t_rep.path if t_rep else modules_by_name[t_mod].path,
+                        symbol_kind=t_rep.kind if t_rep else "reexport",
                         exposure_type="explicit_all",
                         is_explicit=True,
                         exported_from=mod.module_name,
                         evidence_item=f"__all__:{mod.module_name}",
+                        matching_defs=t_defs,
                     )
                 else:
-                    # Module constant/alias listed in `__all__`
                     register_entry(
                         name=export_name,
                         qualified_name=export_name,
@@ -128,14 +152,16 @@ def analyze_public_api(
                         is_explicit=True,
                         exported_from=mod.module_name,
                         evidence_item=f"__all__:{mod.module_name}",
+                        matching_defs=[],
                     )
 
-    # 2. Package-level re-exports inside `__init__.py`
+    # 2. Module-level imports in `__init__.py` (explicit re-export aliases vs inferred imports)
     for mod in ast_result.modules:
         if not mod.is_package_init or mod.syntax_error is not None:
             continue
         for imp in mod.imports:
-            if imp.is_type_checking_only:
+            # Ignore function-scoped imports (e.g. inside `__getattr__`) and TYPE_CHECKING blocks.
+            if imp.is_type_checking_only or imp.scope != "module":
                 continue
             target_mod = _resolve_import_module(mod, imp.module, imp.level, modules_by_name)
             if target_mod is None:
@@ -144,53 +170,64 @@ def analyze_public_api(
                 if raw_name == "*":
                     unresolved_dynamic.add(f"{mod.module_name}:star_import:{target_mod}")
                     continue
-                exported_name = imp.aliases.get(raw_name, raw_name)
-                # Explicit public re-export (`from .x import Y as Y`, or non-underscore import in __init__.py)
+                alias_name = imp.aliases.get(raw_name)
+                exported_name = alias_name if alias_name is not None else raw_name
                 if exported_name.startswith("_"):
                     continue
-                t_sym = symbols_by_mod_name.get((target_mod, raw_name))
-                is_pep484_reexport = imp.aliases.get(raw_name) == raw_name
-                evidence_tag = (
-                    f"explicit_reexport:{mod.module_name}"
-                    if is_pep484_reexport
-                    else f"package_init_import:{mod.module_name}"
-                )
+
+                t_defs = symbols_by_mod_name.get((target_mod, raw_name), [])
+                t_rep = _pick_representative_def(t_defs)
+
+                # Explicit re-export ONLY when using explicit `as <public_name>` alias
+                # (including PEP 484 `from .mod import X as X`).
+                if alias_name is not None:
+                    exposure = "package_reexport"
+                    is_explicit = True
+                    evidence_tag = f"explicit_reexport_alias:{mod.module_name}"
+                else:
+                    exposure = "inferred_package_import"
+                    is_explicit = False
+                    evidence_tag = f"inferred_package_import:{mod.module_name}"
+
                 register_entry(
                     name=exported_name,
-                    qualified_name=t_sym.qualified_name if t_sym else raw_name,
+                    qualified_name=t_rep.qualified_name if t_rep else raw_name,
                     module_name=target_mod,
-                    source_path=t_sym.path if t_sym else modules_by_name[target_mod].path,
-                    symbol_kind=t_sym.kind if t_sym else "reexport",
-                    exposure_type="package_reexport",
-                    is_explicit=True,
+                    source_path=t_rep.path if t_rep else modules_by_name[target_mod].path,
+                    symbol_kind=t_rep.kind if t_rep else "reexport",
+                    exposure_type=exposure,
+                    is_explicit=is_explicit,
                     exported_from=mod.module_name,
                     evidence_item=evidence_tag,
+                    matching_defs=t_defs,
                 )
 
     # 3. Inferred public definitions (top-level public classes/functions & public methods)
-    for sym in ast_result.symbols:
-        if sym.visibility != "public" or sym.is_nested:
+    for (mod_name, qual_name), defs in sorted(symbols_by_mod_qual.items()):
+        rep = _pick_representative_def(defs)
+        if rep is None or rep.visibility != "public" or rep.is_nested:
             continue
-        if _is_private_module(sym.module_name):
+        if _is_private_module(mod_name):
             continue
-        if sym.kind in {"method", "async_method"}:
-            # Only infer methods whose parent class is public.
-            if sym.parent_symbol is None:
+        if rep.kind in {"method", "async_method"}:
+            if rep.parent_symbol is None:
                 continue
-            parent_sym = symbols_by_mod_qual.get((sym.module_name, sym.parent_symbol))
-            if parent_sym is None or parent_sym.visibility != "public":
+            parent_defs = symbols_by_mod_qual.get((mod_name, rep.parent_symbol), [])
+            parent_rep = _pick_representative_def(parent_defs)
+            if parent_rep is None or parent_rep.visibility != "public":
                 continue
 
         register_entry(
-            name=sym.name,
-            qualified_name=sym.qualified_name,
-            module_name=sym.module_name,
-            source_path=sym.path,
-            symbol_kind=sym.kind,
+            name=rep.name,
+            qualified_name=qual_name,
+            module_name=mod_name,
+            source_path=rep.path,
+            symbol_kind=rep.kind,
             exposure_type="public_definition",
             is_explicit=False,
             exported_from=None,
-            evidence_item=f"public_{sym.kind}:{sym.module_name}",
+            evidence_item=f"public_{rep.kind}:{mod_name}",
+            matching_defs=defs,
         )
 
     entries: list[PublicApiEntry] = []
@@ -202,6 +239,10 @@ def analyze_public_api(
         entry = PublicApiEntry(
             name=str(rec["name"]),
             qualified_name=str(rec["qualified_name"]),
+            logical_symbol_id=(
+                str(rec["logical_symbol_id"]) if rec["logical_symbol_id"] is not None else None
+            ),
+            definition_ids=tuple(sorted(rec["definition_ids"])),  # type: ignore[arg-type]
             module_name=str(rec["module_name"]),
             source_path=str(rec["source_path"]),
             symbol_kind=rec["symbol_kind"],  # type: ignore[arg-type]
@@ -224,6 +265,15 @@ def analyze_public_api(
         inferred_public_apis=tuple(sorted(dict.fromkeys(inferred_names))),
         unresolved_dynamic_exports=tuple(sorted(unresolved_dynamic)),
     )
+
+
+def _pick_representative_def(defs: list[SymbolInfo]) -> SymbolInfo | None:
+    if not defs:
+        return None
+    for sym in defs:
+        if not sym.is_overload:
+            return sym
+    return defs[0]
 
 
 def _index_doc_references(documentation: DocumentationInventory) -> dict[str, set[str]]:
@@ -264,6 +314,8 @@ def _resolve_reexport_in_module(
     modules_by_name: dict[str, ModuleAnalysis],
 ) -> tuple[str, str] | None:
     for imp in mod.imports:
+        if imp.scope != "module":
+            continue
         target_mod = _resolve_import_module(mod, imp.module, imp.level, modules_by_name)
         if target_mod is None:
             continue

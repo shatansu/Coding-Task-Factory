@@ -25,12 +25,31 @@ from task_factory.analyzer.scanner import scan_repository
 from task_factory.analyzer.test_analyzer import analyze_tests
 from task_factory.command_runner import CommandRunner
 from task_factory.config import FactoryConfig
+from task_factory.errors import AnalysisError
 from task_factory.logging import get_logger
 from task_factory.logging import log_event
 from task_factory.repo_verifier import assert_repository_verified
 from task_factory.workspace import create_isolated_workspace
 
 logger = get_logger("analyzer")
+
+
+def validate_analysis_output_dir(source_repo: Path, output_dir: Path) -> Path:
+    """Ensure the analysis output directory resolves outside `source_repo` (including symlinks)."""
+    resolved_source = source_repo.expanduser().resolve()
+    resolved_output = output_dir.expanduser().resolve()
+    if resolved_output == resolved_source or resolved_output.is_relative_to(resolved_source):
+        raise AnalysisError(
+            f"Analysis output directory ({resolved_output}) must not be located inside the "
+            f"target repository ({resolved_source}).",
+            code="ANALYSIS_OUTPUT_INSIDE_SOURCE_REPO",
+            details={
+                "source_repo": str(resolved_source),
+                "output_dir": str(resolved_output),
+            },
+            hint="Choose an output directory outside the original target repository.",
+        )
+    return resolved_output
 
 
 def run_repository_analysis(
@@ -59,10 +78,26 @@ def run_repository_analysis(
         runner=cmd_runner,
         allow_dirty=allow_dirty,
     )
-    repository_origin = _read_repository_origin(source_repo, cmd_runner)
 
-    target_output_dir = (output_dir or (config.artifacts_dir / "analysis")).expanduser().resolve()
     use_ws = config.analyzer.use_isolated_workspace
+    if not use_ws and (allow_dirty or not repo_report.is_clean or not repo_report.commit_matches):
+        raise AnalysisError(
+            "Direct repository analysis without an isolated workspace is disallowed when "
+            "allow_dirty=True or the working tree is not cleanly checked out at the expected base commit.",
+            code="ANALYSIS_UNSAFE_DIRECT_REPO",
+            details={
+                "use_isolated_workspace": use_ws,
+                "allow_dirty": allow_dirty,
+                "is_clean": repo_report.is_clean,
+                "commit_matches": repo_report.commit_matches,
+            },
+            hint="Enable analyzer.use_isolated_workspace=True so analysis runs on an isolated clone at expected_base_commit.",
+        )
+
+    raw_output_dir = output_dir or (config.artifacts_dir / "analysis")
+    target_output_dir = validate_analysis_output_dir(source_repo, raw_output_dir)
+
+    repository_origin = _read_repository_origin(source_repo, cmd_runner)
 
     workspace_ctx = (
         create_isolated_workspace(
@@ -155,18 +190,25 @@ def run_repository_analysis(
         summary_path=str(summary_path),
     )
 
+    overall_ok = profile.analysis_status != "failed"
     log_event(
         logger,
-        logging.INFO,
+        logging.INFO if overall_ok else logging.ERROR,
         "analysis_complete",
         "Repository intelligence analysis finished",
+        status=profile.analysis_status,
         modules=profile.statistics.total_modules,
         symbols=profile.statistics.total_symbols,
         tests=profile.statistics.static_test_functions_count,
         duration_ms=duration_ms,
         profile_path=str(profile_path),
     )
-    return AnalysisExecutionReport(profile=profile, runtime=runtime, ok=True)
+    return AnalysisExecutionReport(
+        profile=profile,
+        runtime=runtime,
+        status=profile.analysis_status,
+        ok=overall_ok,
+    )
 
 
 def _read_repository_origin(source_repo: Path, runner: CommandRunner) -> str | None:

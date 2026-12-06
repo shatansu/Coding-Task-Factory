@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from task_factory.analyzer.models import AnalysisIssue
+from task_factory.analyzer.models import DefinitionKind
+from task_factory.analyzer.models import ImportScope
 from task_factory.analyzer.models import ImportStatement
 from task_factory.analyzer.models import ModuleAnalysis
 from task_factory.analyzer.models import ParameterInfo
@@ -117,7 +119,7 @@ def analyze_python_sources(scan_result: RepositoryScanResult) -> AstAnalysisResu
 
         mod_symbols = sorted(
             extractor.symbols,
-            key=lambda s: (s.path, s.start_line, s.qualified_name),
+            key=lambda s: (s.path, s.start_line, s.col_offset, s.qualified_name),
         )
         symbols.extend(mod_symbols)
         modules.append(
@@ -137,7 +139,7 @@ def analyze_python_sources(scan_result: RepositoryScanResult) -> AstAnalysisResu
         )
 
     modules.sort(key=lambda m: (m.module_name, m.path))
-    symbols.sort(key=lambda s: (s.path, s.start_line, s.qualified_name))
+    symbols.sort(key=lambda s: (s.path, s.start_line, s.col_offset, s.qualified_name))
     return AstAnalysisResult(
         modules=tuple(modules),
         symbols=tuple(symbols),
@@ -158,6 +160,13 @@ class _ModuleAstExtractor(ast.NodeVisitor):
         self.all_exports_dynamic: bool = False
         self._scope_stack: list[tuple[str, str]] = []
         self._type_checking_depth = 0
+
+    def _current_import_scope(self) -> ImportScope:
+        if any(kind == "function" for kind, _ in self._scope_stack):
+            return "function"
+        if any(kind == "class" for kind, _ in self._scope_stack):
+            return "class"
+        return "module"
 
     def visit_If(self, node: ast.If) -> None:
         is_tc = _is_type_checking_guard(node.test)
@@ -185,6 +194,7 @@ class _ModuleAstExtractor(ast.NodeVisitor):
                 level=0,
                 is_relative=False,
                 is_type_checking_only=self._type_checking_depth > 0,
+                scope=self._current_import_scope(),
                 line=node.lineno,
             )
         )
@@ -204,6 +214,7 @@ class _ModuleAstExtractor(ast.NodeVisitor):
                 level=node.level,
                 is_relative=node.level > 0,
                 is_type_checking_only=self._type_checking_depth > 0,
+                scope=self._current_import_scope(),
                 line=node.lineno,
             )
         )
@@ -260,14 +271,18 @@ class _ModuleAstExtractor(ast.NodeVisitor):
 
         self.symbols.append(
             SymbolInfo(
-                symbol_id=f"{self.module_name}:{qual_name}",
+                definition_id=f"{self.path}:{qual_name}:{node.lineno}:{node.col_offset}",
+                logical_symbol_id=f"{self.module_name}:{qual_name}",
                 name=node.name,
                 qualified_name=qual_name,
                 kind="class",
+                definition_kind="implementation",
+                is_overload=False,
                 module_name=self.module_name,
                 path=self.path,
                 start_line=node.lineno,
                 end_line=end_line,
+                col_offset=node.col_offset,
                 visibility=visibility,
                 parent_symbol=parent_symbol,
                 is_nested=is_nested,
@@ -275,7 +290,9 @@ class _ModuleAstExtractor(ast.NodeVisitor):
                 bases=bases,
                 parameters=(),
                 return_annotation=None,
-                signature_text=f"class {node.name}({', '.join(bases)})" if bases else f"class {node.name}",
+                signature_text=(
+                    f"class {node.name}({', '.join(bases)})" if bases else f"class {node.name}"
+                ),
                 docstring=ast.get_docstring(node),
             )
         )
@@ -312,19 +329,25 @@ class _ModuleAstExtractor(ast.NodeVisitor):
         params = _extract_parameters(node.args)
         ret_ann = ast.unparse(node.returns) if node.returns is not None else None
         decorators = tuple(ast.unparse(dec) for dec in node.decorator_list)
+        is_overload = _has_overload_decorator(decorators)
+        def_kind: DefinitionKind = "overload" if is_overload else "implementation"
         signature = _render_signature(node.name, params, ret_ann, is_async=is_async)
         end_line = node.end_lineno or node.lineno
 
         self.symbols.append(
             SymbolInfo(
-                symbol_id=f"{self.module_name}:{qual_name}",
+                definition_id=f"{self.path}:{qual_name}:{node.lineno}:{node.col_offset}",
+                logical_symbol_id=f"{self.module_name}:{qual_name}",
                 name=node.name,
                 qualified_name=qual_name,
                 kind=kind,
+                definition_kind=def_kind,
+                is_overload=is_overload,
                 module_name=self.module_name,
                 path=self.path,
                 start_line=node.lineno,
                 end_line=end_line,
+                col_offset=node.col_offset,
                 visibility=_visibility_for_name(node.name),
                 parent_symbol=parent_symbol,
                 is_nested=is_nested,
@@ -368,6 +391,14 @@ class _ModuleAstExtractor(ast.NodeVisitor):
             self.all_exports = tuple(items)
         else:
             self.all_exports_dynamic = True
+
+
+def _has_overload_decorator(decorators: tuple[str, ...]) -> bool:
+    for dec in decorators:
+        base = dec.split("(", 1)[0].strip()
+        if base == "overload" or base.endswith(".overload"):
+            return True
+    return False
 
 
 def _is_type_checking_guard(test: ast.AST) -> bool:
