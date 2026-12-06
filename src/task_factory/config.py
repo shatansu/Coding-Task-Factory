@@ -117,18 +117,22 @@ def _coerce_path(value: Any, *, field_name: str) -> Path:
     return Path(text)
 
 
-def _parse_tools_tuple(value: Any, *, field_name: str) -> tuple[str, ...]:
+def _parse_str_tuple(value: Any, *, field_name: str) -> tuple[str, ...]:
     if isinstance(value, str):
         items = [part.strip() for part in value.split(",") if part.strip()]
     elif isinstance(value, (list, tuple)):
         items = [_require_non_empty_str(item, field_name=field_name) for item in value]
     else:
         raise ConfigurationError(
-            f"{field_name} must be a list of tool names or a comma-separated string.",
+            f"{field_name} must be a list of strings or a comma-separated string.",
             code="CONFIG_INVALID_LIST",
             details={"field": field_name, "value": value},
         )
     return tuple(dict.fromkeys(items))
+
+
+def _parse_tools_tuple(value: Any, *, field_name: str) -> tuple[str, ...]:
+    return _parse_str_tuple(value, field_name=field_name)
 
 
 def _unquote_env_value(raw: str) -> str:
@@ -374,6 +378,71 @@ class LoggingConfig:
 
 
 @dataclass(frozen=True)
+class AnalyzerConfig:
+    """Configuration for Phase 2 static repository intelligence analysis."""
+
+    max_file_size_bytes: int = 1_048_576
+    exclude_globs: tuple[str, ...] = ()
+    max_doc_files: int = 100
+    max_doc_excerpts_per_file: int = 10
+    max_excerpt_chars: int = 400
+    max_code_examples_per_file: int = 8
+    use_isolated_workspace: bool = True
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "max_file_size_bytes",
+            _parse_positive_int(
+                self.max_file_size_bytes,
+                field_name="analyzer.max_file_size_bytes",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "exclude_globs",
+            _parse_str_tuple(self.exclude_globs, field_name="analyzer.exclude_globs"),
+        )
+        object.__setattr__(
+            self,
+            "max_doc_files",
+            _parse_positive_int(self.max_doc_files, field_name="analyzer.max_doc_files"),
+        )
+        object.__setattr__(
+            self,
+            "max_doc_excerpts_per_file",
+            _parse_positive_int(
+                self.max_doc_excerpts_per_file,
+                field_name="analyzer.max_doc_excerpts_per_file",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "max_excerpt_chars",
+            _parse_positive_int(
+                self.max_excerpt_chars,
+                field_name="analyzer.max_excerpt_chars",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "max_code_examples_per_file",
+            _parse_positive_int(
+                self.max_code_examples_per_file,
+                field_name="analyzer.max_code_examples_per_file",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "use_isolated_workspace",
+            _parse_bool(
+                self.use_isolated_workspace,
+                field_name="analyzer.use_isolated_workspace",
+            ),
+        )
+
+
+@dataclass(frozen=True)
 class FactoryConfig:
     """Top-level typed configuration for Coding Task Factory."""
 
@@ -381,6 +450,7 @@ class FactoryConfig:
     environment: RuntimeEnvironmentConfig = field(default_factory=RuntimeEnvironmentConfig)
     workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
+    analyzer: AnalyzerConfig = field(default_factory=AnalyzerConfig)
     artifacts_dir: Path = Path("artifacts")
     config_source: str = "defaults"
 
@@ -420,6 +490,7 @@ class FactoryConfig:
                 format=self.logging.format,
                 file=resolved_log_file,
             ),
+            analyzer=self.analyzer,
             artifacts_dir=_resolve(self.artifacts_dir),
             config_source=self.config_source,
         )
@@ -446,6 +517,7 @@ class FactoryConfig:
             "environment",
             "workspace",
             "logging",
+            "analyzer",
             "artifacts_dir",
             "config_source",
         }
@@ -486,12 +558,22 @@ class FactoryConfig:
             "format",
             "file",
         })
+        analyzer_data = _expect_section(data, "analyzer", allowed_keys={
+            "max_file_size_bytes",
+            "exclude_globs",
+            "max_doc_files",
+            "max_doc_excerpts_per_file",
+            "max_excerpt_chars",
+            "max_code_examples_per_file",
+            "use_isolated_workspace",
+        })
 
         return cls(
             repository=RepositoryConfig(**repo_data),
             environment=RuntimeEnvironmentConfig(**env_data),
             workspace=WorkspaceConfig(**ws_data),
             logging=LoggingConfig(**log_data),
+            analyzer=AnalyzerConfig(**analyzer_data),
             artifacts_dir=data.get("artifacts_dir", Path("artifacts")),
             config_source=str(data.get("config_source", source)),
         )
@@ -578,6 +660,7 @@ def _env_to_nested_dict(env_map: Mapping[str, str]) -> dict[str, Any]:
         "environment": {},
         "workspace": {},
         "logging": {},
+        "analyzer": {},
     }
 
     mapping: dict[str, tuple[str | None, str]] = {
@@ -601,6 +684,13 @@ def _env_to_nested_dict(env_map: Mapping[str, str]) -> dict[str, Any]:
         "CTF_LOG_LEVEL": ("logging", "level"),
         "CTF_LOG_FORMAT": ("logging", "format"),
         "CTF_LOG_FILE": ("logging", "file"),
+        "CTF_ANALYZER_MAX_FILE_SIZE_BYTES": ("analyzer", "max_file_size_bytes"),
+        "CTF_ANALYZER_EXCLUDE_GLOBS": ("analyzer", "exclude_globs"),
+        "CTF_ANALYZER_MAX_DOC_FILES": ("analyzer", "max_doc_files"),
+        "CTF_ANALYZER_MAX_DOC_EXCERPTS_PER_FILE": ("analyzer", "max_doc_excerpts_per_file"),
+        "CTF_ANALYZER_MAX_EXCERPT_CHARS": ("analyzer", "max_excerpt_chars"),
+        "CTF_ANALYZER_MAX_CODE_EXAMPLES_PER_FILE": ("analyzer", "max_code_examples_per_file"),
+        "CTF_ANALYZER_USE_ISOLATED_WORKSPACE": ("analyzer", "use_isolated_workspace"),
         "CTF_ARTIFACTS_DIR": (None, "artifacts_dir"),
     }
 

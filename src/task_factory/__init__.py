@@ -1,10 +1,14 @@
-"""Coding Task Factory — Phase 1 Foundation Package."""
+"""Coding Task Factory — Foundation and Repository Intelligence Analyzer."""
 
 from __future__ import annotations
 
+from task_factory.analyzer.models import AnalysisExecutionReport
+from task_factory.analyzer.models import RepositoryProfile
+from task_factory.analyzer.orchestrator import run_repository_analysis
 from task_factory.command_runner import CommandResult
 from task_factory.command_runner import CommandRunner
 from task_factory.command_runner import windows_path_to_wsl
+from task_factory.config import AnalyzerConfig
 from task_factory.config import FactoryConfig
 from task_factory.config import LoggingConfig
 from task_factory.config import RepositoryConfig
@@ -15,6 +19,7 @@ from task_factory.env_checks import EnvironmentCheckResult
 from task_factory.env_checks import EnvironmentReport
 from task_factory.env_checks import assert_environment_verified
 from task_factory.env_checks import verify_environment
+from task_factory.errors import AnalysisError
 from task_factory.errors import CommandExecutionError
 from task_factory.errors import ConfigurationError
 from task_factory.errors import EnvironmentVerificationError
@@ -35,6 +40,10 @@ __version__ = "0.1.0"
 
 __all__ = [
     "__version__",
+    "AnalysisError",
+    "AnalysisExecutionReport",
+    "AnalyzerConfig",
+    "RepositoryProfile",
     "CommandExecutionError",
     "CommandResult",
     "CommandRunner",
@@ -59,6 +68,7 @@ __all__ = [
     "create_isolated_workspace",
     "get_logger",
     "load_config",
+    "run_repository_analysis",
     "validate_workspace_root",
     "verify_environment",
     "verify_repository",

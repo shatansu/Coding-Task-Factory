@@ -1,10 +1,11 @@
 # Coding Task Factory
 
-Automated pipeline foundation for discovering realistic feature-development opportunities in existing Python repositories, packaging coding tasks to **Harbor v0.25.x** specifications, and validating each task via **NOP** (`reward = 0.0`) and **Oracle** (`reward = 1.0`) execution.
+Automated pipeline for analyzing existing Python repositories, discovering realistic feature-development opportunities, packaging coding tasks to **Harbor v0.25.x** specifications, and validating each task via **NOP** (`reward = 0.0`) and **Oracle** (`reward = 1.0`) execution.
 
-> **Current Scope — Phase 1 (Foundation & Verification Only)**
-> Phase 1 implements typed configuration, read-only baseline repository verification, host/WSL/Docker/Harbor environment checks, isolated temporary workspaces, structured logging/errors, and the verification CLI.
-> Repository analysis, AI feature discovery, task/test/solution generation, Harbor packaging, repair, mutation testing, reporting, and dashboards are **planned for Phases 2+** and are not implemented yet.
+> **Current Scope — Phases 1 & 2 Implemented**
+> - **Phase 1 (Foundation & Verification)**: Typed configuration, read-only baseline repository verification, host/WSL/Docker/Harbor environment checks, isolated `--no-hardlinks` Git clone workspaces, structured logging/errors, and the verification CLI.
+> - **Phase 2 (Repository Intelligence Analyzer)**: Deterministic static analysis transforming a verified Python repository into `artifacts/analysis/repository_profile.json` and `artifacts/analysis/repository_summary.md`.
+> - **Phases 3+ (Planned)**: Feature discovery, task/test/reference-solution generation, Harbor packaging, NOP/Oracle validation, automated repair, mutation testing, reporting, and dashboards are **not implemented yet**.
 
 ---
 
@@ -19,9 +20,9 @@ coding-task-factory/
 ├── ARCHITECTURE.md
 ├── src/
 │   └── task_factory/
-│       ├── __init__.py             # Public Phase 1 exports
+│       ├── __init__.py             # Public Phase 1 & Phase 2 exports
 │       ├── __main__.py             # `python -m task_factory` entry point
-│       ├── cli.py                  # `task-factory` CLI (`config`, `verify-repo`, `verify-env`, `doctor`)
+│       ├── cli.py                  # `task-factory` CLI (`config`, `verify-repo`, `verify-env`, `doctor`, `analyze`)
 │       ├── command_runner.py       # Local & Ubuntu WSL subprocess bridge + Windows->WSL path translation
 │       ├── config.py               # Typed frozen dataclasses, `.env`/TOML/env loaders, validation
 │       ├── env_checks.py           # Probes for Python, Git, WSL, Docker daemon, Harbor 0.25.x, Linux tools
@@ -29,9 +30,25 @@ coding-task-factory/
 │       ├── logging.py              # Console & JSON structured logging with secret redaction
 │       ├── py.typed                # PEP 561 type-marker
 │       ├── repo_verifier.py        # Read-only Git baseline, commit, version, and pytest config verifier
-│       └── workspace.py            # Isolated temporary `--no-hardlinks` Git clone workspace manager
+│       ├── workspace.py            # Isolated temporary `--no-hardlinks` Git clone workspace manager
+│       └── analyzer/               # Phase 2 static Repository Intelligence Analyzer
+│           ├── __init__.py
+│           ├── api_analyzer.py
+│           ├── ast_analyzer.py
+│           ├── dependency_analyzer.py
+│           ├── documentation_analyzer.py
+│           ├── metadata_analyzer.py
+│           ├── models.py
+│           ├── orchestrator.py
+│           ├── profile_builder.py
+│           ├── scanner.py
+│           └── test_analyzer.py
 └── tests/
     ├── conftest.py
+    ├── test_analyzer_ast_and_deps.py
+    ├── test_analyzer_orchestrator_and_cli.py
+    ├── test_analyzer_scanner_and_metadata.py
+    ├── test_analyzer_tests_docs_api.py
     ├── test_cli.py
     ├── test_command_runner.py
     ├── test_config.py
@@ -45,7 +62,7 @@ coding-task-factory/
 
 ## Requirements
 
-- **Host Python**: `>= 3.11` (uses standard library `tomllib`, `dataclasses`, `argparse`, `logging` — zero third-party runtime dependencies)
+- **Host Python**: `>= 3.11` (uses standard library `tomllib`, `ast`, `dataclasses`, `argparse`, `logging` — zero third-party runtime dependencies)
 - **Test Dependency**: `pytest >= 8.0`
 - **Git**: Available on host (and inside Ubuntu WSL when running on Windows)
 - **Linux Runtime (for Docker & Harbor)**:
@@ -105,7 +122,7 @@ Configuration precedence (highest to lowest):
 2. Process environment variables (`CTF_*`)
 3. `.env` file (`./.env` or `--env-file PATH`)
 4. Optional TOML config file (`--config PATH`)
-5. Built-in typed defaults (`RepositoryConfig`, `RuntimeEnvironmentConfig`, `WorkspaceConfig`, `LoggingConfig`)
+5. Built-in typed defaults (`RepositoryConfig`, `RuntimeEnvironmentConfig`, `WorkspaceConfig`, `LoggingConfig`, `AnalyzerConfig`)
 
 ### Key Environment Variables
 
@@ -124,6 +141,13 @@ Configuration precedence (highest to lowest):
 | `CTF_REQUIRED_SYSTEM_TOOLS` | `less` | Comma-separated Linux tools checked in the Linux/WSL environment |
 | `CTF_WORKSPACE_ROOT` | `.task-factory-workspaces` | Temporary workspace directory root (must reside outside `CTF_REPO_PATH`) |
 | `CTF_WORKSPACE_STRATEGY` | `git_clone` | Isolated `--no-hardlinks` Git clone strategy (only `git_clone` is supported) |
+| `CTF_ANALYZER_MAX_FILE_SIZE_BYTES` | `1048576` | Max file size read during static scanning |
+| `CTF_ANALYZER_EXCLUDE_GLOBS` | `""` | Comma-separated additional exclusion glob patterns |
+| `CTF_ANALYZER_MAX_DOC_FILES` | `100` | Maximum documentation files analyzed |
+| `CTF_ANALYZER_MAX_DOC_EXCERPTS_PER_FILE` | `10` | Maximum bounded excerpts per documentation file |
+| `CTF_ANALYZER_MAX_EXCERPT_CHARS` | `400` | Maximum characters per excerpt or code snippet |
+| `CTF_ANALYZER_MAX_CODE_EXAMPLES_PER_FILE` | `8` | Maximum code examples extracted per document |
+| `CTF_ANALYZER_USE_ISOLATED_WORKSPACE` | `true` | Analyze inside an isolated `--no-hardlinks` clone at `CTF_EXPECTED_BASE_COMMIT` |
 
 ---
 
@@ -145,13 +169,6 @@ python -m task_factory verify-repo --repo-path "../pallets click repo/click"
 python -m task_factory verify-repo --repo-path "../pallets click repo/click" --json
 ```
 
-This verifies:
-- Path exists, is a directory, and is the exact Git repository root (`--show-toplevel`)
-- `HEAD` equals `cf19179e8e2fd54c601378cec9e0d21bb12b6fb1`
-- Working tree has no uncommitted changes (`git status --porcelain`)
-- `pyproject.toml` package version matches `8.5.1`
-- Target `[tool.pytest.ini_options]` configuration (including Click's `addopts = "-m 'not stress'"`) is preserved and surfaced
-
 ### Verify Python, Git, WSL, Docker, and Harbor 0.25.x
 
 ```bash
@@ -166,18 +183,24 @@ python -m task_factory doctor --repo-path "../pallets click repo/click"
 python -m task_factory doctor --repo-path "../pallets click repo/click" --json
 ```
 
+### Analyze repository and emit Repository Intelligence Profile (Phase 2)
+
+```bash
+python -m task_factory analyze --repo-path "../pallets click repo/click"
+python -m task_factory analyze --repo-path "../pallets click repo/click" --json
+python -m task_factory analyze --output-dir artifacts/analysis --expected-commit cf19179e8e2fd54c601378cec9e0d21bb12b6fb1
+```
+
+This generates:
+- `artifacts/analysis/repository_profile.json` — deterministic, JSON-serializable Repository Intelligence Profile
+- `artifacts/analysis/repository_summary.md` — concise human-readable codebase report with measured statistics
+
 ---
 
-## Running Unit Tests
+## Running Unit & Integration Tests
 
 From `coding-task-factory/`:
 
 ```bash
 python -m pytest -v
-```
-
-With structured JSON logs or explicit config:
-
-```bash
-python -m pytest -v -c pyproject.toml
 ```

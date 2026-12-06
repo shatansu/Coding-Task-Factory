@@ -12,6 +12,8 @@ from typing import Any
 from typing import TextIO
 
 from task_factory import __version__
+from task_factory.analyzer.models import AnalysisExecutionReport
+from task_factory.analyzer.orchestrator import run_repository_analysis
 from task_factory.command_runner import CommandRunner
 from task_factory.config import FactoryConfig
 from task_factory.config import load_config
@@ -91,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="task-factory",
-        description="Automated Coding Task Factory CLI (Phase 1 Foundation).",
+        description="Automated Coding Task Factory CLI (Phases 1-2).",
         parents=[root_common],
     )
     parser.add_argument(
@@ -171,6 +173,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Treat uncommitted changes in target repository as warnings instead of errors.",
     )
 
+    # `analyze`
+    analyze_parser = subparsers.add_parser(
+        "analyze",
+        help="Run static repository intelligence analysis and generate profile artifacts.",
+        parents=[sub_common],
+    )
+    analyze_parser.add_argument(
+        "--expected-commit",
+        default=None,
+        help="Override expected 40-char base commit SHA.",
+    )
+    analyze_parser.add_argument(
+        "--expected-version",
+        default=None,
+        help="Override expected package version (pass empty string to skip).",
+    )
+    analyze_parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Allow dirty original working tree while still analyzing clean base commit clone.",
+    )
+    analyze_parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Output directory for repository_profile.json and repository_summary.md.",
+    )
+    analyze_parser.add_argument(
+        "--max-file-size-bytes",
+        type=int,
+        default=None,
+        help="Override maximum tracked file size (bytes) read during static scanning.",
+    )
+
     return parser
 
 
@@ -200,12 +236,18 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
     if args.log_format is not None:
         log_ov["format"] = args.log_format
 
+    analyzer_ov: dict[str, Any] = {}
+    if getattr(args, "max_file_size_bytes", None) is not None:
+        analyzer_ov["max_file_size_bytes"] = args.max_file_size_bytes
+
     if repo_ov:
         overrides["repository"] = repo_ov
     if env_ov:
         overrides["environment"] = env_ov
     if log_ov:
         overrides["logging"] = log_ov
+    if analyzer_ov:
+        overrides["analyzer"] = analyzer_ov
     return overrides
 
 
@@ -293,6 +335,17 @@ def main(
                 status_text = "READY" if overall_ok else "NOT READY"
                 print(f"Overall Status: {status_text}", file=out)
             return 0 if overall_ok else 1
+
+        if args.command == "analyze":
+            allow_dirty = bool(getattr(args, "allow_dirty", False))
+            analysis_report = run_repository_analysis(
+                config,
+                output_dir=getattr(args, "output_dir", None),
+                allow_dirty=allow_dirty,
+                runner=runner,
+            )
+            _emit_analysis_report(analysis_report, json_mode=json_mode, out=out)
+            return 0 if analysis_report.ok else 7
 
         parser.error(f"Unknown command: {args.command}")
         return 2
@@ -405,3 +458,65 @@ def _print_env_text(report: EnvironmentReport, *, out: TextIO) -> None:
         ver = f" v{check.version}" if check.version else ""
         print(f"[{tag:<4}] {check.name:<18}{ver} - {check.message}", file=out)
     print(f"Env Status:     {'PASS' if report.ok else 'FAIL'}", file=out)
+
+
+def _emit_analysis_report(
+    report: AnalysisExecutionReport,
+    *,
+    json_mode: bool,
+    out: TextIO,
+) -> None:
+    profile = report.profile
+    stats = profile.statistics
+    if json_mode:
+        payload = {
+            "ok": report.ok,
+            "repository_id": profile.repository_id,
+            "repository_name": profile.repository_name,
+            "base_commit": profile.base_commit,
+            "profile_path": report.runtime.profile_path,
+            "summary_path": report.runtime.summary_path,
+            "statistics": stats.to_dict(),
+            "warnings_count": len(profile.warnings),
+            "errors_count": len(profile.errors),
+            "runtime_metadata": report.runtime.to_dict(),
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False), file=out)
+        return
+
+    print("=== Repository Intelligence Analysis ===", file=out)
+    print(f"Repository ID:  {profile.repository_id}", file=out)
+    print(f"Base Commit:    {profile.base_commit}", file=out)
+    print(f"Layout:         {profile.metadata.project_layout}", file=out)
+    print(f"Tracked Files:  {stats.total_tracked_files} (binary={stats.binary_files})", file=out)
+    print(
+        f"Source Code:    {stats.total_modules} modules, "
+        f"{stats.total_source_lines} lines, {stats.total_symbols} symbols",
+        file=out,
+    )
+    print(
+        f"Dependencies:   {stats.internal_dependency_edges} internal edges, "
+        f"{stats.external_packages_count} external pkgs, "
+        f"{stats.circular_dependency_groups} cycles, "
+        f"{stats.unresolved_imports_count} unresolved",
+        file=out,
+    )
+    print(
+        f"Public API:     {stats.explicit_public_api_count} explicit, "
+        f"{stats.inferred_public_api_count} inferred",
+        file=out,
+    )
+    print(
+        f"Tests:          {stats.test_files_count} files, "
+        f"{stats.static_test_functions_count} static test defs, "
+        f"{stats.fixtures_count} fixtures, {stats.test_mappings_count} mappings",
+        file=out,
+    )
+    print(
+        f"Docs:           {stats.documentation_files_count} documents, "
+        f"{profile.documentation.total_code_examples} code examples",
+        file=out,
+    )
+    print(f"Profile JSON:   {report.runtime.profile_path}", file=out)
+    print(f"Summary MD:     {report.runtime.summary_path}", file=out)
+    print(f"Analysis Status:{' PASS' if report.ok else ' FAIL'}", file=out)

@@ -113,3 +113,10 @@ class WorkspaceError(TaskFactoryError):
 
     default_code = "WORKSPACE_ERROR"
     exit_code = 6
+
+
+class AnalysisError(TaskFactoryError):
+    """Raised when static repository analysis fails."""
+
+    default_code = "ANALYSIS_ERROR"
+    exit_code = 7
