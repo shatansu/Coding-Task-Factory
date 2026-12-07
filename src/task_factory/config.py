@@ -20,6 +20,8 @@ from task_factory.logging import redact_sensitive_data
 ExecutionBackend = Literal["auto", "wsl", "native"]
 WorkspaceStrategy = Literal["git_clone"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
+LLMProviderName = Literal["openai", "gemini", "mock"]
+LLMTransportMode = Literal["auto", "sdk", "http"]
 
 DEFAULT_REPO_PATH = Path("../pallets click repo/click")
 DEFAULT_BASE_COMMIT = "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1"
@@ -64,6 +66,14 @@ def _parse_bool(value: Any, *, field_name: str) -> bool:
 
 
 def _parse_positive_int(value: Any, *, field_name: str) -> int:
+    return _parse_int_bound(value, field_name=field_name, minimum=1)
+
+
+def _parse_non_negative_int(value: Any, *, field_name: str) -> int:
+    return _parse_int_bound(value, field_name=field_name, minimum=0)
+
+
+def _parse_int_bound(value: Any, *, field_name: str, minimum: int) -> int:
     if isinstance(value, bool):
         raise ConfigurationError(
             f"Expected integer for {field_name}, got boolean {value!r}.",
@@ -78,9 +88,39 @@ def _parse_positive_int(value: Any, *, field_name: str) -> int:
             code="CONFIG_INVALID_INT",
             details={"field": field_name, "value": value},
         ) from exc
-    if parsed <= 0:
+    if parsed < minimum:
         raise ConfigurationError(
-            f"{field_name} must be greater than zero (got {parsed}).",
+            f"{field_name} must be >= {minimum} (got {parsed}).",
+            code="CONFIG_OUT_OF_RANGE",
+            details={"field": field_name, "value": parsed},
+        )
+    return parsed
+
+
+def _parse_float_bound(
+    value: Any,
+    *,
+    field_name: str,
+    minimum: float,
+    maximum: float | None = None,
+) -> float:
+    if isinstance(value, bool):
+        raise ConfigurationError(
+            f"Expected float for {field_name}, got boolean {value!r}.",
+            code="CONFIG_INVALID_FLOAT",
+            details={"field": field_name, "value": value},
+        )
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(
+            f"Invalid float value for {field_name}: {value!r}",
+            code="CONFIG_INVALID_FLOAT",
+            details={"field": field_name, "value": value},
+        ) from exc
+    if parsed < minimum or (maximum is not None and parsed > maximum):
+        raise ConfigurationError(
+            f"{field_name} out of range (got {parsed}).",
             code="CONFIG_OUT_OF_RANGE",
             details={"field": field_name, "value": parsed},
         )
@@ -443,6 +483,259 @@ class AnalyzerConfig:
 
 
 @dataclass(frozen=True)
+class LLMConfig:
+    """Provider-independent LLM configuration (credentials resolved from env at runtime)."""
+
+    provider: LLMProviderName = "openai"
+    model: str | None = None
+    api_base_url: str | None = None
+    api_key_env_var: str | None = None
+    timeout_seconds: int = 60
+    max_retries: int = 2
+    retry_backoff_seconds: float = 1.5
+    max_requests: int = 24
+    max_total_tokens: int = 250_000
+    temperature: float = 0.2
+    transport: LLMTransportMode = "auto"
+
+    def __post_init__(self) -> None:
+        normalized_provider = _require_non_empty_str(
+            self.provider, field_name="llm.provider"
+        ).lower()
+        if normalized_provider not in ("openai", "gemini", "mock"):
+            raise ConfigurationError(
+                f"Unsupported llm.provider: {self.provider!r}",
+                code="CONFIG_INVALID_LLM_PROVIDER",
+                details={"field": "llm.provider"},
+                hint="Choose one of: openai, gemini, mock.",
+            )
+        object.__setattr__(self, "provider", normalized_provider)
+
+        for opt_attr in ("model", "api_base_url", "api_key_env_var"):
+            val = getattr(self, opt_attr)
+            if val is not None:
+                cleaned = str(val).strip()
+                object.__setattr__(self, opt_attr, cleaned or None)
+
+        object.__setattr__(
+            self,
+            "timeout_seconds",
+            _parse_positive_int(self.timeout_seconds, field_name="llm.timeout_seconds"),
+        )
+        object.__setattr__(
+            self,
+            "max_retries",
+            _parse_non_negative_int(self.max_retries, field_name="llm.max_retries"),
+        )
+        object.__setattr__(
+            self,
+            "retry_backoff_seconds",
+            _parse_float_bound(
+                self.retry_backoff_seconds,
+                field_name="llm.retry_backoff_seconds",
+                minimum=0.0,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "max_requests",
+            _parse_positive_int(self.max_requests, field_name="llm.max_requests"),
+        )
+        object.__setattr__(
+            self,
+            "max_total_tokens",
+            _parse_positive_int(self.max_total_tokens, field_name="llm.max_total_tokens"),
+        )
+        object.__setattr__(
+            self,
+            "temperature",
+            _parse_float_bound(
+                self.temperature,
+                field_name="llm.temperature",
+                minimum=0.0,
+                maximum=2.0,
+            ),
+        )
+        normalized_transport = _require_non_empty_str(
+            self.transport, field_name="llm.transport"
+        ).lower()
+        if normalized_transport not in ("auto", "sdk", "http"):
+            raise ConfigurationError(
+                f"Unsupported llm.transport: {self.transport!r}",
+                code="CONFIG_INVALID_LLM_TRANSPORT",
+                details={"field": "llm.transport"},
+                hint="Choose one of: auto, sdk, http.",
+            )
+        object.__setattr__(self, "transport", normalized_transport)
+
+
+@dataclass(frozen=True)
+class ScoringWeightsConfig:
+    """Configurable weighted scoring factors for candidate ranking (must sum to 1.0)."""
+
+    novelty: float = 0.25
+    feasibility: float = 0.20
+    testability: float = 0.20
+    practical_usefulness: float = 0.15
+    repository_relevance: float = 0.10
+    evaluation_difficulty: float = 0.10
+
+    def __post_init__(self) -> None:
+        total = 0.0
+        for field_name in (
+            "novelty",
+            "feasibility",
+            "testability",
+            "practical_usefulness",
+            "repository_relevance",
+            "evaluation_difficulty",
+        ):
+            val = _parse_float_bound(
+                getattr(self, field_name),
+                field_name=f"discovery.weights.{field_name}",
+                minimum=0.0,
+                maximum=1.0,
+            )
+            object.__setattr__(self, field_name, val)
+            total += val
+        if abs(total - 1.0) > 1e-6:
+            raise ConfigurationError(
+                f"discovery.weights must sum to 1.0 (got {total:.4f}).",
+                code="CONFIG_INVALID_WEIGHTS",
+                details={"sum": total},
+            )
+
+
+@dataclass(frozen=True)
+class DiscoveryConfig:
+    """Configuration for Phase 3 Feature Discovery Engine."""
+
+    profile_path: Path = Path("artifacts/analysis/repository_profile.json")
+    allow_partial_profile: bool = False
+    candidate_pool_size: int = 20
+    selected_count: int = 5
+    min_quality_score: float = 65.0
+    max_regeneration_rounds: int = 2
+    context_char_budget: int = 12_000
+    max_source_excerpts_per_query: int = 6
+    max_lines_per_excerpt: int = 60
+    enable_llm_semantic_checks: bool = True
+    upstream_snapshot_path: Path | None = None
+    upstream_remote_url: str | None = None
+    upstream_ref: str | None = None
+    weights: ScoringWeightsConfig = field(default_factory=ScoringWeightsConfig)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "profile_path",
+            _coerce_path(self.profile_path, field_name="discovery.profile_path"),
+        )
+        object.__setattr__(
+            self,
+            "allow_partial_profile",
+            _parse_bool(self.allow_partial_profile, field_name="discovery.allow_partial_profile"),
+        )
+        object.__setattr__(
+            self,
+            "candidate_pool_size",
+            _parse_positive_int(self.candidate_pool_size, field_name="discovery.candidate_pool_size"),
+        )
+        object.__setattr__(
+            self,
+            "selected_count",
+            _parse_positive_int(self.selected_count, field_name="discovery.selected_count"),
+        )
+        object.__setattr__(
+            self,
+            "min_quality_score",
+            _parse_float_bound(
+                self.min_quality_score,
+                field_name="discovery.min_quality_score",
+                minimum=0.0,
+                maximum=100.0,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "max_regeneration_rounds",
+            _parse_non_negative_int(
+                self.max_regeneration_rounds,
+                field_name="discovery.max_regeneration_rounds",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "context_char_budget",
+            _parse_positive_int(self.context_char_budget, field_name="discovery.context_char_budget"),
+        )
+        object.__setattr__(
+            self,
+            "max_source_excerpts_per_query",
+            _parse_positive_int(
+                self.max_source_excerpts_per_query,
+                field_name="discovery.max_source_excerpts_per_query",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "max_lines_per_excerpt",
+            _parse_positive_int(
+                self.max_lines_per_excerpt,
+                field_name="discovery.max_lines_per_excerpt",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "enable_llm_semantic_checks",
+            _parse_bool(
+                self.enable_llm_semantic_checks,
+                field_name="discovery.enable_llm_semantic_checks",
+            ),
+        )
+        if self.upstream_snapshot_path is not None:
+            if isinstance(self.upstream_snapshot_path, str) and not self.upstream_snapshot_path.strip():
+                object.__setattr__(self, "upstream_snapshot_path", None)
+            else:
+                object.__setattr__(
+                    self,
+                    "upstream_snapshot_path",
+                    _coerce_path(
+                        self.upstream_snapshot_path,
+                        field_name="discovery.upstream_snapshot_path",
+                    ),
+                )
+        for opt_str in ("upstream_remote_url", "upstream_ref"):
+            raw = getattr(self, opt_str)
+            if raw is not None:
+                cleaned = str(raw).strip()
+                object.__setattr__(self, opt_str, cleaned or None)
+
+        if isinstance(self.weights, Mapping):
+            allowed_w = {
+                "novelty",
+                "feasibility",
+                "testability",
+                "practical_usefulness",
+                "repository_relevance",
+                "evaluation_difficulty",
+            }
+            unknown_w = set(self.weights.keys()) - allowed_w
+            if unknown_w:
+                raise ConfigurationError(
+                    f"Unknown keys in section 'discovery.weights': {sorted(unknown_w)}",
+                    code="CONFIG_UNKNOWN_KEYS",
+                    details={"section": "discovery.weights", "unknown_keys": sorted(unknown_w)},
+                )
+            object.__setattr__(self, "weights", ScoringWeightsConfig(**dict(self.weights)))
+        elif not isinstance(self.weights, ScoringWeightsConfig):
+            raise ConfigurationError(
+                "discovery.weights must be a ScoringWeightsConfig or mapping.",
+                code="CONFIG_INVALID_SECTION",
+            )
+
+
+@dataclass(frozen=True)
 class FactoryConfig:
     """Top-level typed configuration for Coding Task Factory."""
 
@@ -451,6 +744,8 @@ class FactoryConfig:
     workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     analyzer: AnalyzerConfig = field(default_factory=AnalyzerConfig)
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
     artifacts_dir: Path = Path("artifacts")
     config_source: str = "defaults"
 
@@ -470,6 +765,11 @@ class FactoryConfig:
             return expanded.resolve() if expanded.is_absolute() else (anchor / expanded).resolve()
 
         resolved_log_file = _resolve(self.logging.file) if self.logging.file else None
+        resolved_upstream_snap = (
+            _resolve(self.discovery.upstream_snapshot_path)
+            if self.discovery.upstream_snapshot_path
+            else None
+        )
         return FactoryConfig(
             repository=RepositoryConfig(
                 path=_resolve(self.repository.path),
@@ -491,6 +791,23 @@ class FactoryConfig:
                 file=resolved_log_file,
             ),
             analyzer=self.analyzer,
+            llm=self.llm,
+            discovery=DiscoveryConfig(
+                profile_path=_resolve(self.discovery.profile_path),
+                allow_partial_profile=self.discovery.allow_partial_profile,
+                candidate_pool_size=self.discovery.candidate_pool_size,
+                selected_count=self.discovery.selected_count,
+                min_quality_score=self.discovery.min_quality_score,
+                max_regeneration_rounds=self.discovery.max_regeneration_rounds,
+                context_char_budget=self.discovery.context_char_budget,
+                max_source_excerpts_per_query=self.discovery.max_source_excerpts_per_query,
+                max_lines_per_excerpt=self.discovery.max_lines_per_excerpt,
+                enable_llm_semantic_checks=self.discovery.enable_llm_semantic_checks,
+                upstream_snapshot_path=resolved_upstream_snap,
+                upstream_remote_url=self.discovery.upstream_remote_url,
+                upstream_ref=self.discovery.upstream_ref,
+                weights=self.discovery.weights,
+            ),
             artifacts_dir=_resolve(self.artifacts_dir),
             config_source=self.config_source,
         )
@@ -518,6 +835,8 @@ class FactoryConfig:
             "workspace",
             "logging",
             "analyzer",
+            "llm",
+            "discovery",
             "artifacts_dir",
             "config_source",
         }
@@ -567,6 +886,35 @@ class FactoryConfig:
             "max_code_examples_per_file",
             "use_isolated_workspace",
         })
+        llm_data = _expect_section(data, "llm", allowed_keys={
+            "provider",
+            "model",
+            "api_base_url",
+            "api_key_env_var",
+            "timeout_seconds",
+            "max_retries",
+            "retry_backoff_seconds",
+            "max_requests",
+            "max_total_tokens",
+            "temperature",
+            "transport",
+        })
+        discovery_data = _expect_section(data, "discovery", allowed_keys={
+            "profile_path",
+            "allow_partial_profile",
+            "candidate_pool_size",
+            "selected_count",
+            "min_quality_score",
+            "max_regeneration_rounds",
+            "context_char_budget",
+            "max_source_excerpts_per_query",
+            "max_lines_per_excerpt",
+            "enable_llm_semantic_checks",
+            "upstream_snapshot_path",
+            "upstream_remote_url",
+            "upstream_ref",
+            "weights",
+        })
 
         return cls(
             repository=RepositoryConfig(**repo_data),
@@ -574,6 +922,8 @@ class FactoryConfig:
             workspace=WorkspaceConfig(**ws_data),
             logging=LoggingConfig(**log_data),
             analyzer=AnalyzerConfig(**analyzer_data),
+            llm=LLMConfig(**llm_data),
+            discovery=DiscoveryConfig(**discovery_data),
             artifacts_dir=data.get("artifacts_dir", Path("artifacts")),
             config_source=str(data.get("config_source", source)),
         )
@@ -661,6 +1011,8 @@ def _env_to_nested_dict(env_map: Mapping[str, str]) -> dict[str, Any]:
         "workspace": {},
         "logging": {},
         "analyzer": {},
+        "llm": {},
+        "discovery": {},
     }
 
     mapping: dict[str, tuple[str | None, str]] = {
@@ -691,6 +1043,34 @@ def _env_to_nested_dict(env_map: Mapping[str, str]) -> dict[str, Any]:
         "CTF_ANALYZER_MAX_EXCERPT_CHARS": ("analyzer", "max_excerpt_chars"),
         "CTF_ANALYZER_MAX_CODE_EXAMPLES_PER_FILE": ("analyzer", "max_code_examples_per_file"),
         "CTF_ANALYZER_USE_ISOLATED_WORKSPACE": ("analyzer", "use_isolated_workspace"),
+        "CTF_LLM_PROVIDER": ("llm", "provider"),
+        "CTF_LLM_MODEL": ("llm", "model"),
+        "CTF_LLM_BASE_URL": ("llm", "api_base_url"),
+        "OPENAI_BASE_URL": ("llm", "api_base_url"),
+        "CTF_LLM_API_KEY_ENV_VAR": ("llm", "api_key_env_var"),
+        "CTF_LLM_TIMEOUT_SECONDS": ("llm", "timeout_seconds"),
+        "CTF_LLM_MAX_RETRIES": ("llm", "max_retries"),
+        "CTF_LLM_RETRY_BACKOFF_SECONDS": ("llm", "retry_backoff_seconds"),
+        "CTF_LLM_MAX_REQUESTS": ("llm", "max_requests"),
+        "CTF_LLM_MAX_TOTAL_TOKENS": ("llm", "max_total_tokens"),
+        "CTF_LLM_TEMPERATURE": ("llm", "temperature"),
+        "CTF_LLM_TRANSPORT": ("llm", "transport"),
+        "CTF_DISCOVERY_PROFILE_PATH": ("discovery", "profile_path"),
+        "CTF_DISCOVERY_ALLOW_PARTIAL_PROFILE": ("discovery", "allow_partial_profile"),
+        "CTF_DISCOVERY_CANDIDATE_POOL_SIZE": ("discovery", "candidate_pool_size"),
+        "CTF_DISCOVERY_SELECTED_COUNT": ("discovery", "selected_count"),
+        "CTF_DISCOVERY_MIN_QUALITY_SCORE": ("discovery", "min_quality_score"),
+        "CTF_DISCOVERY_MAX_REGENERATION_ROUNDS": ("discovery", "max_regeneration_rounds"),
+        "CTF_DISCOVERY_CONTEXT_CHAR_BUDGET": ("discovery", "context_char_budget"),
+        "CTF_DISCOVERY_MAX_SOURCE_EXCERPTS_PER_QUERY": (
+            "discovery",
+            "max_source_excerpts_per_query",
+        ),
+        "CTF_DISCOVERY_MAX_LINES_PER_EXCERPT": ("discovery", "max_lines_per_excerpt"),
+        "CTF_DISCOVERY_ENABLE_LLM_SEMANTIC_CHECKS": ("discovery", "enable_llm_semantic_checks"),
+        "CTF_DISCOVERY_UPSTREAM_SNAPSHOT_PATH": ("discovery", "upstream_snapshot_path"),
+        "CTF_DISCOVERY_UPSTREAM_REMOTE_URL": ("discovery", "upstream_remote_url"),
+        "CTF_DISCOVERY_UPSTREAM_REF": ("discovery", "upstream_ref"),
         "CTF_ARTIFACTS_DIR": (None, "artifacts_dir"),
     }
 
@@ -698,7 +1078,17 @@ def _env_to_nested_dict(env_map: Mapping[str, str]) -> dict[str, Any]:
         if env_key not in env_map:
             continue
         raw_val = env_map[env_key]
-        if raw_val == "" and env_key in {"CTF_EXPECTED_VERSION", "CTF_LOG_FILE"}:
+        if raw_val == "" and env_key in {
+            "CTF_EXPECTED_VERSION",
+            "CTF_LOG_FILE",
+            "CTF_LLM_MODEL",
+            "CTF_LLM_BASE_URL",
+            "OPENAI_BASE_URL",
+            "CTF_LLM_API_KEY_ENV_VAR",
+            "CTF_DISCOVERY_UPSTREAM_SNAPSHOT_PATH",
+            "CTF_DISCOVERY_UPSTREAM_REMOTE_URL",
+            "CTF_DISCOVERY_UPSTREAM_REF",
+        }:
             parsed_val: Any = None
         elif raw_val == "":
             continue

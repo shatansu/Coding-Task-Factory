@@ -1,4 +1,4 @@
-"""Command-line interface for Coding Task Factory (Phase 1)."""
+"""Command-line interface for Coding Task Factory (Phases 1-3)."""
 
 from __future__ import annotations
 
@@ -17,9 +17,12 @@ from task_factory.analyzer.orchestrator import run_repository_analysis
 from task_factory.command_runner import CommandRunner
 from task_factory.config import FactoryConfig
 from task_factory.config import load_config
+from task_factory.discovery.models import DiscoveryExecutionReport
+from task_factory.discovery.orchestrator import run_discovery_pipeline
 from task_factory.env_checks import EnvironmentReport
 from task_factory.env_checks import verify_environment
 from task_factory.errors import TaskFactoryError
+from task_factory.llm.factory import inspect_llm_configuration
 from task_factory.logging import configure_logging
 from task_factory.repo_verifier import RepositoryVerificationReport
 from task_factory.repo_verifier import verify_repository
@@ -207,6 +210,124 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override maximum tracked file size (bytes) read during static scanning.",
     )
 
+    # `discover`
+    discover_parser = subparsers.add_parser(
+        "discover",
+        help="Run AI-powered feature discovery against a verified Repository Intelligence Profile.",
+        parents=[sub_common],
+    )
+    discover_parser.add_argument(
+        "--expected-commit",
+        default=None,
+        help="Override expected 40-char base commit SHA.",
+    )
+    discover_parser.add_argument(
+        "--expected-version",
+        default=None,
+        help="Override expected package version (pass empty string to skip).",
+    )
+    discover_parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Allow dirty working tree on target repo while analyzing clean base-commit clone.",
+    )
+    discover_parser.add_argument(
+        "--profile-path",
+        type=Path,
+        default=None,
+        help="Path to Phase 2 repository_profile.json.",
+    )
+    discover_parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Output directory for discovery JSON and Markdown artifacts.",
+    )
+    discover_parser.add_argument(
+        "--provider",
+        choices=("openai", "gemini", "mock"),
+        default=None,
+        help="LLM provider backend (`openai` or `gemini`; `mock` requires test flag).",
+    )
+    discover_parser.add_argument(
+        "--model",
+        default=None,
+        help="Override LLM model identifier.",
+    )
+    discover_parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Custom OpenAI-compatible or Gemini API base URL.",
+    )
+    discover_parser.add_argument(
+        "--candidate-count",
+        type=int,
+        default=None,
+        help="Target initial candidate pool size (default 20).",
+    )
+    discover_parser.add_argument(
+        "--selected-count",
+        type=int,
+        default=None,
+        help="Number of top diverse feature opportunities to select (default 5).",
+    )
+    discover_parser.add_argument(
+        "--min-score",
+        type=float,
+        default=None,
+        help="Minimum weighted score (0-100) required to pass mandatory selection gates.",
+    )
+    discover_parser.add_argument(
+        "--max-requests",
+        type=int,
+        default=None,
+        help="Maximum bounded LLM API requests for the discovery run.",
+    )
+    discover_parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Maximum cumulative LLM token budget for the discovery run.",
+    )
+    discover_parser.add_argument(
+        "--context-budget",
+        type=int,
+        default=None,
+        help="Maximum retrieved repository characters per LLM prompt.",
+    )
+    discover_parser.add_argument(
+        "--max-regeneration-rounds",
+        type=int,
+        default=None,
+        help="Maximum targeted regeneration rounds if fewer than selected-count candidates pass gates.",
+    )
+    discover_parser.add_argument(
+        "--allow-partial-profile",
+        action="store_true",
+        help="Allow running discovery on a Phase 2 profile with analysis_status='partial'.",
+    )
+    discover_parser.add_argument(
+        "--no-llm-semantic-checks",
+        action="store_true",
+        help="Skip optional LLM novelty/duplicate semantic arbitration passes.",
+    )
+    discover_parser.add_argument(
+        "--upstream-snapshot",
+        type=Path,
+        default=None,
+        help="Optional pinned local upstream directory or changelog snapshot to check novelty against.",
+    )
+    discover_parser.add_argument(
+        "--upstream-remote-url",
+        default=None,
+        help="Optional explicit upstream git remote URL for novelty checking.",
+    )
+    discover_parser.add_argument(
+        "--upstream-ref",
+        default=None,
+        help="Optional explicit upstream git ref/tag paired with --upstream-remote-url.",
+    )
+
     return parser
 
 
@@ -240,6 +361,42 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "max_file_size_bytes", None) is not None:
         analyzer_ov["max_file_size_bytes"] = args.max_file_size_bytes
 
+    llm_ov: dict[str, Any] = {}
+    if getattr(args, "provider", None) is not None:
+        llm_ov["provider"] = args.provider
+    if getattr(args, "model", None) is not None:
+        llm_ov["model"] = args.model
+    if getattr(args, "base_url", None) is not None:
+        llm_ov["api_base_url"] = args.base_url
+    if getattr(args, "max_requests", None) is not None:
+        llm_ov["max_requests"] = args.max_requests
+    if getattr(args, "max_tokens", None) is not None:
+        llm_ov["max_total_tokens"] = args.max_tokens
+
+    discovery_ov: dict[str, Any] = {}
+    if getattr(args, "profile_path", None) is not None:
+        discovery_ov["profile_path"] = args.profile_path
+    if getattr(args, "candidate_count", None) is not None:
+        discovery_ov["candidate_pool_size"] = args.candidate_count
+    if getattr(args, "selected_count", None) is not None:
+        discovery_ov["selected_count"] = args.selected_count
+    if getattr(args, "min_score", None) is not None:
+        discovery_ov["min_quality_score"] = args.min_score
+    if getattr(args, "context_budget", None) is not None:
+        discovery_ov["context_char_budget"] = args.context_budget
+    if getattr(args, "max_regeneration_rounds", None) is not None:
+        discovery_ov["max_regeneration_rounds"] = args.max_regeneration_rounds
+    if getattr(args, "allow_partial_profile", False):
+        discovery_ov["allow_partial_profile"] = True
+    if getattr(args, "no_llm_semantic_checks", False):
+        discovery_ov["enable_llm_semantic_checks"] = False
+    if getattr(args, "upstream_snapshot", None) is not None:
+        discovery_ov["upstream_snapshot_path"] = args.upstream_snapshot
+    if getattr(args, "upstream_remote_url", None) is not None:
+        discovery_ov["upstream_remote_url"] = args.upstream_remote_url
+    if getattr(args, "upstream_ref", None) is not None:
+        discovery_ov["upstream_ref"] = args.upstream_ref
+
     if repo_ov:
         overrides["repository"] = repo_ov
     if env_ov:
@@ -248,6 +405,10 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides["logging"] = log_ov
     if analyzer_ov:
         overrides["analyzer"] = analyzer_ov
+    if llm_ov:
+        overrides["llm"] = llm_ov
+    if discovery_ov:
+        overrides["discovery"] = discovery_ov
     return overrides
 
 
@@ -314,6 +475,7 @@ def main(
                 allow_dirty=allow_dirty,
             )
             env_report = verify_environment(config, runner=runner)
+            llm_info = inspect_llm_configuration(config.llm, env_file=args.env_file)
             overall_ok = repo_report.ok and env_report.ok
             if json_mode:
                 payload = {
@@ -322,6 +484,7 @@ def main(
                     "config_source": config.config_source,
                     "repository": repo_report.to_dict(),
                     "environment": env_report.to_dict(),
+                    "llm": llm_info,
                 }
                 print(json.dumps(payload, indent=2, ensure_ascii=False), file=out)
             else:
@@ -332,6 +495,16 @@ def main(
                 print("", file=out)
                 _print_env_text(env_report, out=out)
                 print("", file=out)
+                cred_note = (
+                    f"configured via {llm_info['credential_source_env_var']}"
+                    if llm_info["credential_configured"]
+                    else f"not set (checked {', '.join(llm_info['credential_env_candidates']) or 'none'})"
+                )
+                print(
+                    f"LLM Config:     provider={llm_info['provider']}, "
+                    f"model={llm_info['model']}, credentials={cred_note}",
+                    file=out,
+                )
                 status_text = "READY" if overall_ok else "NOT READY"
                 print(f"Overall Status: {status_text}", file=out)
             return 0 if overall_ok else 1
@@ -346,6 +519,18 @@ def main(
             )
             _emit_analysis_report(analysis_report, json_mode=json_mode, out=out)
             return 0 if analysis_report.ok else 7
+
+        if args.command == "discover":
+            allow_dirty = bool(getattr(args, "allow_dirty", False))
+            discovery_report = run_discovery_pipeline(
+                config,
+                profile_path_override=getattr(args, "profile_path", None),
+                output_dir_override=getattr(args, "output_dir", None),
+                allow_dirty=allow_dirty,
+                runner=runner,
+            )
+            _emit_discovery_report(discovery_report, json_mode=json_mode, out=out)
+            return 0 if discovery_report.status != "insufficient_candidates" else 10
 
         parser.error(f"Unknown command: {args.command}")
         return 2
@@ -522,3 +707,63 @@ def _emit_analysis_report(
     print(f"Profile JSON:   {report.runtime.profile_path}", file=out)
     print(f"Summary MD:     {report.runtime.summary_path}", file=out)
     print(f"Analysis Status:{' ' + report.status.upper()}", file=out)
+
+
+def _emit_discovery_report(
+    report: DiscoveryExecutionReport,
+    *,
+    json_mode: bool,
+    out: TextIO,
+) -> None:
+    meta = report.run_metadata
+    if json_mode:
+        payload = {
+            "ok": report.status != "insufficient_candidates",
+            "status": report.status,
+            "run_metadata": meta.to_dict(),
+            "selected_features": [
+                {
+                    "candidate_id": c.candidate_id,
+                    "title": c.title,
+                    "repository_area": c.repository_area,
+                    "category": c.category,
+                    "difficulty": c.difficulty,
+                    "overall_score": round(c.overall_score, 2),
+                }
+                for c in report.selected_candidates
+            ],
+            "emitted_files": report.emitted_files,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False), file=out)
+        return
+
+    print("=== AI Feature Discovery ===", file=out)
+    print(f"Repository:     {meta.repository_name}", file=out)
+    print(f"Base Commit:    {meta.base_commit}", file=out)
+    print(f"LLM Provider:   {meta.provider} ({meta.model})", file=out)
+    print(
+        f"Candidates:     {meta.total_candidates_generated} generated, "
+        f"{meta.qualified_candidates_count} qualified, "
+        f"{meta.rejected_candidates_count} rejected, "
+        f"{meta.selected_candidates_count} selected",
+        file=out,
+    )
+    print(f"Regenerations:  {meta.regeneration_rounds_used}", file=out)
+    print(
+        f"LLM Budget:     {meta.llm_budget.get('requests_made', 0)}/"
+        f"{meta.llm_budget.get('max_requests', 0)} requests, "
+        f"{meta.llm_budget.get('total_tokens', 0)}/"
+        f"{meta.llm_budget.get('max_total_tokens', 0)} tokens",
+        file=out,
+    )
+    for idx, cand in enumerate(report.selected_candidates, start=1):
+        print(
+            f"  {idx}. [{cand.candidate_id}] {cand.title} "
+            f"(area={cand.repository_area}, cat={cand.category}, score={cand.overall_score:.1f})",
+            file=out,
+        )
+    for lim in report.limitations:
+        print(f"LIMITATION:     {lim}", file=out)
+    print(f"Report MD:      {report.emitted_files.get('discovery_report', '')}", file=out)
+    print(f"Selected JSON:  {report.emitted_files.get('selected_features', '')}", file=out)
+    print(f"Status:         {report.status.upper()}", file=out)

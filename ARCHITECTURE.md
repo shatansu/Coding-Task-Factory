@@ -1,6 +1,6 @@
 # Architecture — Coding Task Factory
 
-This document defines the system architecture for the Innodata AI Hackathon (Track 1) Coding Task Factory, clearly distinguishing **Phase 1 & Phase 2 (Implemented)** from **Phases 3+ (Planned)**.
+This document defines the system architecture for the Innodata AI Hackathon (Track 1) Coding Task Factory, clearly distinguishing **Phases 1–3 (Implemented)** from **Phases 4+ (Planned)**.
 
 ---
 
@@ -29,8 +29,16 @@ flowchart LR
         PROF["profile_builder.py\nJSON Profile & Summary MD"]
     end
 
-    subgraph P3["Phases 3+: Automated Pipeline (Planned)"]
-        DISC["Feature Discovery Engine"]
+    subgraph P3["Phase 3: AI Feature Discovery Engine (Implemented)"]
+        LLM["llm/\nOpenAI & Gemini Providers + Budgets"]
+        RET["discovery/context_retriever.py\nBounded BM25 & Symbol Graph"]
+        CAP["discovery/capability_analyzer.py\nDeterministic + AI Seams"]
+        CAND["discovery/candidate_generator.py\nBatched Gen + Regeneration"]
+        GATES["discovery/ Verification Gates\nEvidence, Novelty, Feasibility, Testability, Dupes"]
+        SEL["discovery/scorer.py & selector.py\nWeighted Rank & Diversity Top-K"]
+    end
+
+    subgraph P4["Phases 4+: Packaging & Validation (Planned)"]
         GEN["Task & Test Generation"]
         SOL["Reference Solution Engine"]
         PKG["Harbor Package Builder"]
@@ -52,7 +60,11 @@ flowchart LR
     DOC --> PROF
     API --> PROF
 
-    PROF -.-> DISC -.-> GEN -.-> SOL -.-> PKG -.-> VAL -.-> REP
+    PROF --> RET
+    PROF --> CAP
+    LLM --> CAND
+    RET --> CAND --> GATES --> SEL
+    SEL -.-> GEN -.-> SOL -.-> PKG -.-> VAL -.-> REP
     ENV -.-> VAL
 ```
 
@@ -66,13 +78,15 @@ flowchart LR
 | Read-Only Repository Baseline Verifier | **Implemented (Phase 1)** | `src/task_factory/repo_verifier.py` |
 | Toolchain & Harbor 0.25.x Verifier | **Implemented (Phase 1)** | `src/task_factory/env_checks.py` |
 | Isolated Temporary Workspace Manager | **Implemented (Phase 1)** | `src/task_factory/workspace.py` |
-| Verification & Analysis CLI Entry Point | **Implemented (Phases 1–2)** | `src/task_factory/cli.py`, `src/task_factory/__main__.py` |
+| Verification & Discovery CLI Entry Point | **Implemented (Phases 1–3)** | `src/task_factory/cli.py`, `src/task_factory/__main__.py` |
 | Repository Scanner & Metadata Analyzer | **Implemented (Phase 2)** | `analyzer/scanner.py`, `analyzer/metadata_analyzer.py` |
 | Python AST & Dependency Graph Analyzers | **Implemented (Phase 2)** | `analyzer/ast_analyzer.py`, `analyzer/dependency_analyzer.py` |
 | Pytest Test, Doc & Public API Analyzers | **Implemented (Phase 2)** | `analyzer/test_analyzer.py`, `analyzer/documentation_analyzer.py`, `analyzer/api_analyzer.py` |
 | Deterministic Profile Builder & Orchestrator | **Implemented (Phase 2)** | `analyzer/models.py`, `analyzer/profile_builder.py`, `analyzer/orchestrator.py` |
-| Feature Discovery, Task/Test/Solution Generation | Planned (Phases 3+) | — |
-| Harbor v0.25.x Builder, NOP/Oracle Validator, Repair, Export | Planned (Phases 3–5) | — |
+| Provider-Independent LLM Layer | **Implemented (Phase 3)** | `llm/base.py`, `llm/models.py`, `llm/openai_provider.py`, `llm/gemini_provider.py`, `llm/mock_provider.py`, `llm/factory.py` |
+| Feature Discovery Engine & Multi-Gate Pipeline | **Implemented (Phase 3)** | `discovery/*.py` (loader, BM25 retriever, capability analyzer, generator, validators, scorer, diversity selector, reporting, orchestrator) |
+| Task/Test/Solution Generation & Harbor Packaging | Planned (Phases 4+) | — |
+| Harbor v0.25.x Builder, NOP/Oracle Validator, Repair, Export | Planned (Phases 4–5) | — |
 
 ---
 
@@ -124,6 +138,30 @@ Investigation of `pallets/click` (`8.5.1`, commit `cf19179e8e2fd54c601378cec9e0d
 
 ---
 
-## 4. Target Harbor v0.25.x Validation Contract (Phases 3–5)
+## 4. Phase 3 AI Feature Discovery & LLM Architecture
+
+### 4.1 Provider-Independent LLM Layer (`src/task_factory/llm/`)
+- `LLMProvider` enforces `LLMBudgetTracker` ceilings (`max_requests`, `max_total_tokens`), bounded exponential retries respecting `Retry-After` headers, non-retryable auth failures, strict JSON payload extraction (`extract_json_payload`), and secret redaction (`sanitize_secret_text` + redacted `__repr__`).
+- `OpenAIProvider` and `GeminiProvider` default to `transport="auto"`: preferring official SDKs (`openai`, `google-genai`) when installed via optional `.[llm]` extras while transparently falling back to stdlib `urllib.request` HTTPS transport (`x-goog-api-key` header for Gemini — never `?key=` URL query strings) so zero required runtime dependencies are preserved.
+- `MockLLMProvider` is restricted strictly to unit tests and requires `allow_mock=True`; `create_llm_provider()` never falls back to mocks when live API credentials are missing.
+
+### 4.2 Grounded Context Retrieval & Prompt-Injection Isolation
+- `profile_loader.py` validates `schema_version` (`2.x`), `base_commit`, refuses `"failed"` profiles unconditionally, and refuses `"partial"` profiles unless `--allow-partial-profile` / `allow_partial_profile=True` is explicitly set.
+- `context_retriever.py` builds a deterministic BM25 + dependency-neighbor + public-API-weighted index strictly inside an isolated `--no-hardlinks` base-commit clone, capping character budgets and line windows.
+- `prompts.py` encloses all repository code, docstrings, comments, and changelogs inside `<untrusted_repo_excerpt ...>` tags paired with explicit system instructions treating repository contents strictly as passive data.
+
+### 4.3 Separation of Facts, Heuristics & Validation Gates
+- `capability_analyzer.py` labels statically extracted subsystem groups as `provenance="deterministic_extraction"` and any optional AI extension-seam synthesis as `provenance="ai_inferred"`.
+- Every candidate runs through 6 mandatory admission gates before ranking and selection:
+  1. `evidence_validator.py`: verifies cited files, line bounds, modules, `definition_id`s, and `logical_symbol_id`s against the base profile and clone, performing bounded profile-only ID backfill when unambiguous.
+  2. `novelty_checker.py`: inspects parameter/member signatures, tests/docs/`CHANGES.md`, optional local upstream snapshots / git refs, and optional batched LLM verification — conservatively rejecting `existing_behavior` and `uncertain_novelty`, and explicitly logging when no upstream snapshot/remote check is configured.
+  3. `feasibility_checker.py`: rejects bug fixes, doc-only edits, symbol renames, test-only additions, external network/credential dependencies, and whole-repo rewrites.
+  4. `testability_checker.py`: validates deterministic acceptance criteria, edge cases, and local fail-on-base/pass-on-oracle testability (explicitly documented as *predicted testability*, not executed test validation).
+  5. `duplicate_detector.py`: compares lexical, behavioral, acceptance-criteria, and symbol overlaps with optional LLM semantic tie-breaking without falsely penalizing distinct capabilities inside the same module.
+  6. `scorer.py` & `selector.py`: applies configurable heuristic weights (25% novelty, 20% feasibility, 20% testability, 15% practical usefulness, 10% repository relevance, 10% evaluation difficulty), requires `weighted_total >= min_quality_score`, triggers bounded regeneration rounds across underrepresented repository areas, and returns honest `insufficient_candidates` status rather than padding with rejected or duplicate proposals.
+
+---
+
+## 5. Target Harbor v0.25.x Validation Contract (Phases 4–5)
 
 Each generated task in later phases will start independently from the verified base commit and emit a Harbor v0.25.x task directory containing `instruction.md`, `task.toml`, `environment/`, `solution/`, `tests/`, `tests/fail_to_pass.json`, and `tests/pass_to_pass.json`, validated via `harbor lint`, `harbor run -a nop` (expected reward `0.0`), and `harbor run -a oracle` (expected reward `1.0`).

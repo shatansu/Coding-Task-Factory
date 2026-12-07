@@ -2,10 +2,11 @@
 
 Automated pipeline for analyzing existing Python repositories, discovering realistic feature-development opportunities, packaging coding tasks to **Harbor v0.25.x** specifications, and validating each task via **NOP** (`reward = 0.0`) and **Oracle** (`reward = 1.0`) execution.
 
-> **Current Scope — Phases 1 & 2 Implemented**
+> **Current Scope — Phases 1, 2 & 3 Implemented**
 > - **Phase 1 (Foundation & Verification)**: Typed configuration, read-only baseline repository verification, host/WSL/Docker/Harbor environment checks, isolated `--no-hardlinks` Git clone workspaces, structured logging/errors, and the verification CLI.
 > - **Phase 2 (Repository Intelligence Analyzer)**: Deterministic static analysis transforming a verified Python repository into `artifacts/analysis/repository_profile.json` and `artifacts/analysis/repository_summary.md`.
-> - **Phases 3+ (Planned)**: Feature discovery, task/test/reference-solution generation, Harbor packaging, NOP/Oracle validation, automated repair, mutation testing, reporting, and dashboards are **not implemented yet**.
+> - **Phase 3 (AI-Powered Feature Discovery Engine)**: Provider-independent LLM layer (`openai`, `gemini`, test-only `mock`), BM25 + symbol-graph context retrieval, deterministic capability mapping, multi-gate grounding/novelty/feasibility/testability/duplicate validation, diversity-aware top-K selection, and atomic artifacts under `artifacts/discovery/`.
+> - **Phases 4+ (Planned)**: Reference solution generation, automated feature tests, Harbor v0.25.x packaging, NOP/Oracle execution validation, automated repair, mutation testing, and reporting dashboards are **not implemented yet**.
 
 ---
 
@@ -20,9 +21,9 @@ coding-task-factory/
 ├── ARCHITECTURE.md
 ├── src/
 │   └── task_factory/
-│       ├── __init__.py             # Public Phase 1 & Phase 2 exports
+│       ├── __init__.py             # Public Phase 1, Phase 2 & Phase 3 exports
 │       ├── __main__.py             # `python -m task_factory` entry point
-│       ├── cli.py                  # `task-factory` CLI (`config`, `verify-repo`, `verify-env`, `doctor`, `analyze`)
+│       ├── cli.py                  # `task-factory` CLI (`config`, `verify-repo`, `verify-env`, `doctor`, `analyze`, `discover`)
 │       ├── command_runner.py       # Local & Ubuntu WSL subprocess bridge + Windows->WSL path translation
 │       ├── config.py               # Typed frozen dataclasses, `.env`/TOML/env loaders, validation
 │       ├── env_checks.py           # Probes for Python, Git, WSL, Docker daemon, Harbor 0.25.x, Linux tools
@@ -31,18 +32,42 @@ coding-task-factory/
 │       ├── py.typed                # PEP 561 type-marker
 │       ├── repo_verifier.py        # Read-only Git baseline, commit, version, and pytest config verifier
 │       ├── workspace.py            # Isolated temporary `--no-hardlinks` Git clone workspace manager
-│       └── analyzer/               # Phase 2 static Repository Intelligence Analyzer
+│       ├── llm/                    # Provider-independent LLM abstractions (`openai`, `gemini`, `mock`)
+│       │   ├── __init__.py
+│       │   ├── base.py             # Budget enforcement, retry/backoff, JSON parsing, secret redaction
+│       │   ├── factory.py          # Safe env credential resolution (never falls back to mock)
+│       │   ├── gemini_provider.py  # Gemini SDK + stdlib HTTPS transport (`x-goog-api-key`)
+│       │   ├── mock_provider.py    # Deterministic test-only scripted provider
+│       │   ├── models.py           # `LLMRequest`, `LLMResponse`, `TokenUsage`, `LLMBudgetTracker`
+│       │   └── openai_provider.py  # OpenAI / OpenAI-compatible SDK + stdlib HTTPS transport
+│       ├── analyzer/               # Phase 2 static Repository Intelligence Analyzer
+│       │   ├── __init__.py
+│       │   ├── api_analyzer.py
+│       │   ├── ast_analyzer.py
+│       │   ├── dependency_analyzer.py
+│       │   ├── documentation_analyzer.py
+│       │   ├── metadata_analyzer.py
+│       │   ├── models.py
+│       │   ├── orchestrator.py
+│       │   ├── profile_builder.py
+│       │   ├── scanner.py
+│       │   └── test_analyzer.py
+│       └── discovery/              # Phase 3 AI-Powered Feature Discovery Engine
 │           ├── __init__.py
-│           ├── api_analyzer.py
-│           ├── ast_analyzer.py
-│           ├── dependency_analyzer.py
-│           ├── documentation_analyzer.py
-│           ├── metadata_analyzer.py
-│           ├── models.py
-│           ├── orchestrator.py
-│           ├── profile_builder.py
-│           ├── scanner.py
-│           └── test_analyzer.py
+│           ├── capability_analyzer.py  # Deterministic area clustering + optional AI synthesis
+│           ├── candidate_generator.py  # Diverse batched candidate generation & regeneration
+│           ├── context_retriever.py    # Bounded BM25 + symbol-graph retriever over base clone
+│           ├── duplicate_detector.py   # Hybrid lexical, structural & optional LLM duplicate detection
+│           ├── evidence_validator.py   # Profile/file/line/definition_id grounding & repair
+│           ├── feasibility_checker.py  # Scope, dependency & prohibited-category validator
+│           ├── models.py               # `FeatureCandidate`, assessments, `DiscoveryRunMetadata`
+│           ├── novelty_checker.py      # Multi-query base/upstream novelty checker
+│           ├── orchestrator.py         # Discovery pipeline orchestration & bounded regeneration
+│           ├── profile_loader.py       # Schema/commit/status verification for Phase 2 profiles
+│           ├── prompts.py              # Injection-fenced prompts & JSON schema builders
+│           ├── reporting.py            # Atomic JSON & Markdown artifact writers
+│           ├── scorer.py               # Weighted heuristic scorer & 6 mandatory validation gates
+│           └── selector.py             # Diversity-aware top-K selection
 └── tests/
     ├── conftest.py
     ├── test_analyzer_ast_and_deps.py
@@ -52,7 +77,10 @@ coding-task-factory/
     ├── test_cli.py
     ├── test_command_runner.py
     ├── test_config.py
+    ├── test_discovery_pipeline.py
     ├── test_env_checks.py
+    ├── test_llm_live_smoke.py
+    ├── test_llm_providers.py
     ├── test_logging_and_errors.py
     ├── test_repo_verifier.py
     └── test_workspace.py
@@ -148,6 +176,17 @@ Configuration precedence (highest to lowest):
 | `CTF_ANALYZER_MAX_EXCERPT_CHARS` | `400` | Maximum characters per excerpt or code snippet |
 | `CTF_ANALYZER_MAX_CODE_EXAMPLES_PER_FILE` | `8` | Maximum code examples extracted per document |
 | `CTF_ANALYZER_USE_ISOLATED_WORKSPACE` | `true` | Analyze inside an isolated `--no-hardlinks` clone at `CTF_EXPECTED_BASE_COMMIT` |
+| `CTF_LLM_PROVIDER` | `openai` | Active LLM provider (`openai` or `gemini`; optional SDKs via `.[llm]` or stdlib HTTPS) |
+| `CTF_LLM_MODEL` | provider default | Override model ID (`gpt-4o-mini` for OpenAI, `gemini-2.5-flash` for Gemini) |
+| `CTF_LLM_API_BASE_URL` | `""` | Custom OpenAI-compatible or Gemini API base URL |
+| `CTF_LLM_MAX_REQUESTS` | `24` | Hard request ceiling per discovery run |
+| `CTF_LLM_MAX_TOKENS` | `250000` | Hard cumulative token ceiling per discovery run |
+| `CTF_DISCOVERY_PROFILE_PATH` | `artifacts/analysis/repository_profile.json` | Phase 2 Repository Intelligence Profile consumed by discovery |
+| `CTF_DISCOVERY_CANDIDATE_POOL_SIZE` | `20` | Initial candidate target count across capability areas |
+| `CTF_DISCOVERY_SELECTED_COUNT` | `5` | Target count of diverse top feature specifications |
+| `CTF_DISCOVERY_MIN_QUALITY_SCORE` | `65.0` | Minimum weighted score (0–100) required by mandatory selection gates |
+| `CTF_DISCOVERY_CONTEXT_CHAR_BUDGET` | `12000` | Maximum retrieved repository characters injected per prompt |
+| `CTF_DISCOVERY_UPSTREAM_SNAPSHOT_PATH` | `""` | Optional local upstream snapshot/changelog to verify post-base novelty |
 
 ---
 
@@ -197,6 +236,24 @@ This generates:
 
 > **Safety Guards**: Analysis refuses output directories inside the target repository (resolving symlinks) and disallows `use_isolated_workspace=false` when `allow_dirty=true` or the source checkout is not clean at `expected_base_commit`.
 
+### Discover diverse feature opportunities (Phase 3)
+
+Export a real provider API key first (for OpenAI or Gemini — credentials are read strictly from environment / `.env` and never stored in config objects or logs):
+
+```bash
+export OPENAI_API_KEY="..."   # or GEMINI_API_KEY="..." with --provider gemini
+python -m task_factory discover --repo-path "../pallets click repo/click"
+python -m task_factory discover --provider gemini --model gemini-2.5-flash --json
+```
+
+This generates under `artifacts/discovery/`:
+- `capability_inventory.json` — extracted subsystems distinguishing `deterministic_extraction` from optional `ai_inferred` architectural summaries
+- `candidate_features.json` — full evaluated candidate pool (including gate verdicts and weighted score breakdowns)
+- `rejected_features.json` — explicit gate failures (fabricated evidence, existing/uncertain novelty, bug fixes, prohibited categories, low testability, duplicates)
+- `selected_features.json` — up to `selected_count` (5) diverse, gate-passing feature specifications (or honest `insufficient_candidates` status; returns exit code `10` if `< selected_count` pass)
+- `discovery_report.md` — Markdown review report with explicit epistemic disclaimers (`predicted testability`, heuristic scoring, upstream verification limits)
+- `discovery_run.json` — isolated runtime telemetry (timestamps, duration, `run_id`, token/request counts, limitations)
+
 ---
 
 ## Running Unit & Integration Tests
@@ -206,3 +263,5 @@ From `coding-task-factory/`:
 ```bash
 python -m pytest -v
 ```
+
+> Note: `tests/test_llm_live_smoke.py` is skipped cleanly unless `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY` is present in the environment.

@@ -120,3 +120,49 @@ class AnalysisError(TaskFactoryError):
 
     default_code = "ANALYSIS_ERROR"
     exit_code = 7
+
+
+class LLMProviderError(TaskFactoryError):
+    """Raised when an LLM provider request, budget, auth, or parsing step fails."""
+
+    default_code = "LLM_PROVIDER_ERROR"
+    exit_code = 8
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = "unknown",
+        category: str = "provider_error",
+        status_code: int | None = None,
+        retryable: bool = False,
+        code: str | None = None,
+        details: dict[str, Any] | None = None,
+        hint: str | None = None,
+    ) -> None:
+        merged: dict[str, Any] = {
+            "provider": provider,
+            "category": category,
+            "retryable": retryable,
+        }
+        if status_code is not None:
+            merged["status_code"] = status_code
+        if details:
+            merged.update(details)
+        super().__init__(
+            message,
+            code=code or self.default_code,
+            details=merged,
+            hint=hint,
+        )
+        self.provider = provider
+        self.category = category
+        self.status_code = status_code
+        self.retryable = retryable
+
+
+class DiscoveryError(TaskFactoryError):
+    """Raised when Phase 3 feature discovery validation or orchestration fails."""
+
+    default_code = "DISCOVERY_ERROR"
+    exit_code = 9
