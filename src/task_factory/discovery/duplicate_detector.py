@@ -1,4 +1,4 @@
-"""Hybrid lexical, structural, and optional LLM semantic duplicate detector."""
+"""Cross-pool semantic duplicate detector preventing rejected candidates from blocking valid ones."""
 
 from __future__ import annotations
 
@@ -44,11 +44,7 @@ _WORD_RE = re.compile(r"[a-z0-9_]{2,}")
 
 
 def _content_tokens(text: str) -> set[str]:
-    return {
-        tok
-        for tok in _WORD_RE.findall(text.lower())
-        if tok not in _STOPWORDS
-    }
+    return {tok for tok in _WORD_RE.findall(text.lower()) if tok not in _STOPWORDS}
 
 
 def _jaccard(a: set[str], b: set[str]) -> float:
@@ -58,18 +54,28 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(union) if union else 0.0
 
 
+def _is_pre_duplicate_eligible(candidate: FeatureCandidate) -> bool:
+    """Only candidates passing schema, evidence, novelty, feasibility, and testability may win canonically."""
+    if candidate.schema_validation_errors:
+        return False
+    if candidate.evidence_validation is None or not candidate.evidence_validation.passed:
+        return False
+    if candidate.novelty_assessment is None or candidate.novelty_assessment.status != "novel":
+        return False
+    if candidate.feasibility_assessment is None or not candidate.feasibility_assessment.feasible:
+        return False
+    if candidate.testability_assessment is None or not candidate.testability_assessment.testable:
+        return False
+    return True
+
+
 def _preliminary_rank_key(candidate: FeatureCandidate) -> tuple[int, float, int, str]:
-    ev_ok = 1 if (candidate.evidence_validation and candidate.evidence_validation.passed) else 0
-    nov_ok = 1 if (candidate.novelty_assessment and candidate.novelty_assessment.status == "novel") else 0
-    feas_ok = 1 if (candidate.feasibility_assessment and candidate.feasibility_assessment.feasible) else 0
-    test_ok = 1 if (candidate.testability_assessment and candidate.testability_assessment.testable) else 0
-    gate_count = ev_ok + nov_ok + feas_ok + test_ok
-    avg_hint = (
-        candidate.llm_useful_score
-        + candidate.llm_relevance_score
-        + candidate.llm_difficulty_score
-    ) / 3.0
-    return (-gate_count, -avg_hint, candidate.generation_round, candidate.candidate_id)
+    eligible = 1 if _is_pre_duplicate_eligible(candidate) else 0
+    useful = candidate.llm_useful_score if candidate.llm_useful_score is not None else 0.0
+    rel = candidate.llm_relevance_score if candidate.llm_relevance_score is not None else 0.0
+    diff = candidate.llm_difficulty_score if candidate.llm_difficulty_score is not None else 0.0
+    avg_hint = (useful + rel + diff) / 3.0
+    return (-eligible, -avg_hint, candidate.generation_round, candidate.candidate_id)
 
 
 def detect_duplicates(
@@ -77,13 +83,24 @@ def detect_duplicates(
     *,
     config: DiscoveryConfig,
     llm_provider: LLMProvider | None = None,
+    pair_decision_cache: dict[tuple[str, str], tuple[bool, str]] | None = None,
 ) -> list[FeatureCandidate]:
-    """Identify semantic duplicates without penalizing distinct features in the same module."""
-    ordered = sorted(candidates, key=_preliminary_rank_key)
+    """Identify cross-pool duplicates without letting rejected candidates eliminate valid ones."""
+    cache = pair_decision_cache if pair_decision_cache is not None else {}
+
+    eligible_pool = sorted(
+        [c for c in candidates if _is_pre_duplicate_eligible(c)],
+        key=_preliminary_rank_key,
+    )
+    ineligible_pool = sorted(
+        [c for c in candidates if not _is_pre_duplicate_eligible(c)],
+        key=_preliminary_rank_key,
+    )
+
     accepted_canonical: list[FeatureCandidate] = []
     borderline_pairs: list[tuple[FeatureCandidate, FeatureCandidate, float, float, float]] = []
 
-    for cand in ordered:
+    def _compare_pair(cand: FeatureCandidate, prev: FeatureCandidate) -> tuple[float, float, float, float]:
         title_tokens = _content_tokens(cand.title)
         behavior_tokens = _content_tokens(
             f"{cand.title} {cand.proposed_behavior} {cand.api_surface_impact} "
@@ -91,34 +108,35 @@ def detect_duplicates(
         )
         sym_set = set(cand.affected_logical_symbol_ids) or set(cand.affected_symbols)
 
-        matched_dup: tuple[FeatureCandidate, float, float, float] | None = None
-        best_borderline: tuple[FeatureCandidate, float, float, float] | None = None
+        prev_title = _content_tokens(prev.title)
+        prev_behavior = _content_tokens(
+            f"{prev.title} {prev.proposed_behavior} {prev.api_surface_impact} "
+            + " ".join(prev.acceptance_criteria)
+        )
+        prev_syms = set(prev.affected_logical_symbol_ids) or set(prev.affected_symbols)
+
+        title_sim = _jaccard(title_tokens, prev_title)
+        behav_sim = _jaccard(behavior_tokens, prev_behavior)
+        sym_overlap = _jaccard(sym_set, prev_syms)
+        combined = 0.40 * title_sim + 0.50 * behav_sim + 0.10 * sym_overlap
+        return title_sim, sym_overlap, behav_sim, combined
+
+    # Phase 1: Deduplicate ONLY among pre-gate-eligible candidates so rejected ones cannot block valid ones.
+    for cand in eligible_pool:
+        matched_dup: tuple[FeatureCandidate, float, float, float, float] | None = None
+        best_borderline: tuple[FeatureCandidate, float, float, float, float] | None = None
 
         for prev in accepted_canonical:
-            prev_title = _content_tokens(prev.title)
-            prev_behavior = _content_tokens(
-                f"{prev.title} {prev.proposed_behavior} {prev.api_surface_impact} "
-                + " ".join(prev.acceptance_criteria)
-            )
-            prev_syms = set(prev.affected_logical_symbol_ids) or set(prev.affected_symbols)
-
-            title_sim = _jaccard(title_tokens, prev_title)
-            behav_sim = _jaccard(behavior_tokens, prev_behavior)
-            sym_overlap = _jaccard(sym_set, prev_syms)
-
-            # Combined similarity emphasizes title + proposed behavior rather than module identity alone.
-            combined = 0.40 * title_sim + 0.50 * behav_sim + 0.10 * sym_overlap
-
+            title_sim, sym_overlap, behav_sim, combined = _compare_pair(cand, prev)
             if title_sim >= 0.62 or behav_sim >= 0.55 or combined >= 0.58:
-                matched_dup = (prev, title_sim, sym_overlap, behav_sim)
+                matched_dup = (prev, title_sim, sym_overlap, behav_sim, combined)
                 break
-            if (behav_sim >= 0.30 or (title_sim >= 0.35 and sym_overlap >= 0.50)):
+            if behav_sim >= 0.30 or (title_sim >= 0.35 and sym_overlap >= 0.50):
                 if best_borderline is None or behav_sim > best_borderline[3]:
-                    best_borderline = (prev, title_sim, sym_overlap, behav_sim)
+                    best_borderline = (prev, title_sim, sym_overlap, behav_sim, combined)
 
         if matched_dup is not None:
-            prev, title_sim, sym_overlap, behav_sim = matched_dup
-            combined = 0.40 * title_sim + 0.50 * behav_sim + 0.10 * sym_overlap
+            prev, title_sim, sym_overlap, behav_sim, combined = matched_dup
             cand.duplicate_decision = DuplicateDecision(
                 is_duplicate=True,
                 duplicate_of_candidate_id=prev.candidate_id,
@@ -135,12 +153,28 @@ def detect_duplicates(
             continue
 
         if best_borderline is not None:
-            prev, title_sim, sym_overlap, behav_sim = best_borderline
+            prev, title_sim, sym_overlap, behav_sim, combined = best_borderline
+            fp_pair = tuple(sorted((cand.content_fingerprint or cand.candidate_id, prev.content_fingerprint or prev.candidate_id)))
+            if fp_pair in cache:
+                is_dup_cached, cached_reason = cache[fp_pair]
+                cand.duplicate_decision = DuplicateDecision(
+                    is_duplicate=is_dup_cached,
+                    duplicate_of_candidate_id=prev.candidate_id if is_dup_cached else None,
+                    similarity_score=combined,
+                    lexical_similarity=title_sim,
+                    symbol_overlap=sym_overlap,
+                    behavioral_similarity=behav_sim,
+                    llm_semantic_overlap=is_dup_cached,
+                    rationale=cached_reason,
+                )
+                if not is_dup_cached:
+                    accepted_canonical.append(cand)
+                continue
+
             borderline_pairs.append((cand, prev, title_sim, sym_overlap, behav_sim))
-            # Provisionally treat as non-duplicate unless LLM confirms semantic overlap.
             cand.duplicate_decision = DuplicateDecision(
                 is_duplicate=False,
-                similarity_score=0.40 * title_sim + 0.50 * behav_sim + 0.10 * sym_overlap,
+                similarity_score=combined,
                 lexical_similarity=title_sim,
                 symbol_overlap=sym_overlap,
                 behavioral_similarity=behav_sim,
@@ -152,11 +186,11 @@ def detect_duplicates(
         else:
             cand.duplicate_decision = DuplicateDecision(
                 is_duplicate=False,
-                rationale="Distinct behavioral proposal across accepted candidates.",
+                rationale="Distinct behavioral proposal across eligible candidates.",
             )
         accepted_canonical.append(cand)
 
-    # Optional single batched LLM arbitration for borderline pairs.
+    # Optional batched LLM arbitration for newly seen borderline eligible pairs.
     if (
         llm_provider is not None
         and config.enable_llm_semantic_checks
@@ -189,9 +223,8 @@ def detect_duplicates(
                     },
                 }
             )
-        messages = build_duplicate_check_prompt(candidate_pairs=pairs_payload)
         req = LLMRequest(
-            messages=messages,
+            messages=build_duplicate_check_prompt(candidate_pairs=pairs_payload),
             purpose="duplicate_check:batch_1",
             response_format="json",
             json_required_keys=("pair_decisions",),
@@ -202,13 +235,17 @@ def detect_duplicates(
             for dec in data.get("pair_decisions") or []:
                 if not isinstance(dec, dict):
                     continue
-                pair_id = str(dec.get("pair_id") or "")
-                mapped = pair_map.get(pair_id)
+                mapped = pair_map.get(str(dec.get("pair_id") or ""))
                 if mapped is None:
                     continue
                 cand, prev, t_sim, s_ov, b_sim = mapped
                 is_dup = bool(dec.get("is_duplicate", False))
+                reason = str(dec.get("rationale") or "")
                 combined = 0.40 * t_sim + 0.50 * b_sim + 0.10 * s_ov
+                fp_pair = tuple(
+                    sorted((cand.content_fingerprint or cand.candidate_id, prev.content_fingerprint or prev.candidate_id))
+                )
+                cache[fp_pair] = (is_dup, reason)
                 cand.duplicate_decision = DuplicateDecision(
                     is_duplicate=is_dup,
                     duplicate_of_candidate_id=prev.candidate_id if is_dup else None,
@@ -217,7 +254,7 @@ def detect_duplicates(
                     symbol_overlap=s_ov,
                     behavioral_similarity=b_sim,
                     llm_semantic_overlap=is_dup,
-                    rationale=str(dec.get("rationale") or ""),
+                    rationale=reason,
                 )
         except LLMProviderError as exc:
             log_event(
@@ -226,6 +263,34 @@ def detect_duplicates(
                 "discovery.duplicates.llm_skipped",
                 "Skipping optional LLM duplicate check due to provider/budget error.",
                 category=exc.category,
+            )
+
+    # Phase 2: Annotate ineligible/rejected candidates against canonical accepted ones for clean reporting.
+    canonical_for_rejected = [
+        c for c in eligible_pool if c.duplicate_decision is None or not c.duplicate_decision.is_duplicate
+    ]
+    for cand in ineligible_pool:
+        matched: tuple[FeatureCandidate, float, float, float, float] | None = None
+        for prev in canonical_for_rejected:
+            title_sim, sym_overlap, behav_sim, combined = _compare_pair(cand, prev)
+            if title_sim >= 0.62 or behav_sim >= 0.55 or combined >= 0.58:
+                matched = (prev, title_sim, sym_overlap, behav_sim, combined)
+                break
+        if matched is not None:
+            prev, title_sim, sym_overlap, behav_sim, combined = matched
+            cand.duplicate_decision = DuplicateDecision(
+                is_duplicate=True,
+                duplicate_of_candidate_id=prev.candidate_id,
+                similarity_score=combined,
+                lexical_similarity=title_sim,
+                symbol_overlap=sym_overlap,
+                behavioral_similarity=behav_sim,
+                rationale=f"Overlaps accepted candidate {prev.candidate_id} ({prev.title!r}).",
+            )
+        else:
+            cand.duplicate_decision = DuplicateDecision(
+                is_duplicate=False,
+                rationale="Already rejected on upstream validation gates (not compared canonically against other rejected items).",
             )
 
     return candidates

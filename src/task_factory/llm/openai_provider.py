@@ -52,6 +52,7 @@ class OpenAIProvider(LLMProvider):
         max_retries: int = 2,
         retry_backoff_seconds: float = 1.5,
         default_temperature: float = 0.2,
+        default_max_output_tokens: int = 2048,
         transport: Literal["auto", "sdk", "http"] = "auto",
         budget: LLMBudgetTracker | None = None,
         sleep_fn: Callable[[float], None] | None = None,
@@ -70,6 +71,7 @@ class OpenAIProvider(LLMProvider):
             max_retries=max_retries,
             retry_backoff_seconds=retry_backoff_seconds,
             default_temperature=default_temperature,
+            default_max_output_tokens=default_max_output_tokens,
             budget=budget,
             sleep_fn=sleep_fn,
         )

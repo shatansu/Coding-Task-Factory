@@ -20,11 +20,31 @@ EvidenceSourceKind = Literal[
     "dependency_graph",
 ]
 NoveltyStatus = Literal["novel", "existing_behavior", "uncertain_novelty"]
+NoveltyClassificationDetail = Literal[
+    "novel_extension",
+    "partial_existing_capability",
+    "existing_behavior",
+    "uncertain_novelty",
+]
 UpstreamCheckStatus = Literal[
     "not_checked",
     "not_found_in_upstream",
     "found_in_upstream",
+    "partial_search",
+    "unavailable",
     "check_failed",
+]
+SnippetStatus = Literal[
+    "unprovided",
+    "matched_source",
+    "repaired_from_source",
+    "rejected_fabricated",
+    "unverified",
+]
+CandidateProvenance = Literal[
+    "llm_generated",
+    "llm_regenerated",
+    "manual_or_test_fixture",
 ]
 DifficultyLevel = Literal["easy", "medium", "hard"]
 SelectionStatus = Literal["pending", "selected", "not_selected", "rejected"]
@@ -42,6 +62,9 @@ class EvidenceReference:
     qualified_name: str | None = None
     source_kind: EvidenceSourceKind = "source_code"
     snippet: str = ""
+    canonical_snippet: str = ""
+    snippet_status: SnippetStatus = "unverified"
+    referenced_symbol_verified: bool = False
     rationale: str = ""
     verified: bool = False
     verification_note: str = ""
@@ -56,6 +79,9 @@ class EvidenceReference:
             "qualified_name": self.qualified_name,
             "source_kind": self.source_kind,
             "snippet": self.snippet,
+            "canonical_snippet": self.canonical_snippet,
+            "snippet_status": self.snippet_status,
+            "referenced_symbol_verified": self.referenced_symbol_verified,
             "rationale": self.rationale,
             "verified": self.verified,
             "verification_note": self.verification_note,
@@ -206,15 +232,22 @@ class CapabilityInventory:
 
 @dataclass
 class NoveltyAssessment:
-    """Outcome of checking whether a proposed feature already exists in base or upstream."""
+    """Outcome of checking base-commit novelty separately from upstream repository novelty."""
 
     status: NoveltyStatus
     novelty_score: float
     rationale: str
+    base_commit_status: NoveltyStatus = "uncertain_novelty"
+    classification_detail: NoveltyClassificationDetail = "uncertain_novelty"
+    confidence: float = 0.0
+    targeted_queries_run: list[str] = field(default_factory=list)
     matching_symbols: list[str] = field(default_factory=list)
     matching_docs_or_changelog: list[str] = field(default_factory=list)
     evidence_against_existing: list[str] = field(default_factory=list)
     upstream_status: UpstreamCheckStatus = "not_checked"
+    upstream_commit_sha: str | None = None
+    upstream_retrieved_at: str | None = None
+    upstream_evidence: list[str] = field(default_factory=list)
     upstream_notes: str = (
         "No pinned upstream snapshot or remote reference configured; "
         "novelty is verified against the configured base commit only."
@@ -224,12 +257,19 @@ class NoveltyAssessment:
     def to_dict(self) -> dict[str, Any]:
         return {
             "status": self.status,
+            "base_commit_status": self.base_commit_status,
+            "classification_detail": self.classification_detail,
+            "confidence": round(self.confidence, 2),
             "novelty_score": round(self.novelty_score, 2),
             "rationale": self.rationale,
+            "targeted_queries_run": list(self.targeted_queries_run),
             "matching_symbols": list(self.matching_symbols),
             "matching_docs_or_changelog": list(self.matching_docs_or_changelog),
             "evidence_against_existing": list(self.evidence_against_existing),
             "upstream_status": self.upstream_status,
+            "upstream_commit_sha": self.upstream_commit_sha,
+            "upstream_retrieved_at": self.upstream_retrieved_at,
+            "upstream_evidence": list(self.upstream_evidence),
             "upstream_notes": self.upstream_notes,
             "llm_semantic_check_used": self.llm_semantic_check_used,
         }
@@ -246,6 +286,10 @@ class FeasibilityAssessment:
     compatibility_notes: str
     rationale: str
     prohibited_category: str | None = None
+    python_compatibility_ok: bool = True
+    dependency_availability_ok: bool = True
+    independent_base_impl_ok: bool = True
+    semantic_review_used: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -255,6 +299,10 @@ class FeasibilityAssessment:
             "feasibility_score": round(self.feasibility_score, 2),
             "dependency_impact": self.dependency_impact,
             "compatibility_notes": self.compatibility_notes,
+            "python_compatibility_ok": self.python_compatibility_ok,
+            "dependency_availability_ok": self.dependency_availability_ok,
+            "independent_base_impl_ok": self.independent_base_impl_ok,
+            "semantic_review_used": self.semantic_review_used,
             "rationale": self.rationale,
         }
 
@@ -270,6 +318,8 @@ class TestabilityAssessment:
     rationale: str
     deterministic_assertions: list[str] = field(default_factory=list)
     isolation_risks: list[str] = field(default_factory=list)
+    contract_specificity_ok: bool = True
+    semantic_review_used: bool = False
     prediction_disclaimer: str = (
         "Predicted testability derived from static code inspection and acceptance criteria; "
         "not executed test validation."
@@ -283,6 +333,8 @@ class TestabilityAssessment:
             "base_commit_failure_mechanism": self.base_commit_failure_mechanism,
             "deterministic_assertions": list(self.deterministic_assertions),
             "isolation_risks": list(self.isolation_risks),
+            "contract_specificity_ok": self.contract_specificity_ok,
+            "semantic_review_used": self.semantic_review_used,
             "prediction_disclaimer": self.prediction_disclaimer,
             "rationale": self.rationale,
         }
@@ -298,9 +350,11 @@ class EvidenceValidationResult:
     repaired_fields: list[str] = field(default_factory=list)
     verified_file_paths: list[str] = field(default_factory=list)
     verified_definition_ids: list[str] = field(default_factory=list)
+    validated_test_references: list[str] = field(default_factory=list)
+    ambiguous_symbols: list[str] = field(default_factory=list)
     epistemic_note: str = (
-        "Validates that cited files, line spans, and symbols exist at base commit; "
-        "does not by itself prove proposed runtime behavior."
+        "Structural reference verification confirms cited files, line bounds, snippets, and symbols "
+        "exist at base commit; it does not prove semantic correctness of proposed behavioral claims."
     )
 
     def to_dict(self) -> dict[str, Any]:
@@ -311,6 +365,8 @@ class EvidenceValidationResult:
             "repaired_fields": list(self.repaired_fields),
             "verified_file_paths": list(self.verified_file_paths),
             "verified_definition_ids": list(self.verified_definition_ids),
+            "validated_test_references": list(self.validated_test_references),
+            "ambiguous_symbols": list(self.ambiguous_symbols),
             "epistemic_note": self.epistemic_note,
         }
 
@@ -397,9 +453,13 @@ class FeatureCandidate:
     regression_risk_areas: list[str]
     difficulty: DifficultyLevel = "medium"
     generation_round: int = 1
-    llm_useful_score: float = 75.0
-    llm_relevance_score: float = 75.0
-    llm_difficulty_score: float = 75.0
+    provenance: CandidateProvenance = "llm_generated"
+    llm_useful_score: float | None = None
+    llm_relevance_score: float | None = None
+    llm_difficulty_score: float | None = None
+    schema_validation_errors: list[str] = field(default_factory=list)
+    content_fingerprint: str = ""
+    evaluation_history: list[str] = field(default_factory=list)
     novelty_assessment: NoveltyAssessment | None = None
     feasibility_assessment: FeasibilityAssessment | None = None
     testability_assessment: TestabilityAssessment | None = None
@@ -439,6 +499,9 @@ class FeatureCandidate:
             "regression_risk_areas": list(self.regression_risk_areas),
             "difficulty": self.difficulty,
             "generation_round": self.generation_round,
+            "provenance": self.provenance,
+            "schema_validation_errors": list(self.schema_validation_errors),
+            "evaluation_history": list(self.evaluation_history),
             "novelty_verdict": (
                 self.novelty_assessment.status if self.novelty_assessment else "unchecked"
             ),
@@ -483,16 +546,24 @@ class UpstreamVerificationSummary:
 
     configured: bool
     mode: Literal["disabled", "local_snapshot", "remote_ref"]
+    verification_status: Literal["disabled", "verified", "partial_search", "unavailable", "failed"] = "disabled"
     source_reference: str | None = None
     verified_against_ref: str | None = None
+    resolved_commit_sha: str | None = None
+    retrieved_at: str | None = None
+    evidence: list[str] = field(default_factory=list)
     limitation: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "configured": self.configured,
             "mode": self.mode,
+            "verification_status": self.verification_status,
             "source_reference": self.source_reference,
             "verified_against_ref": self.verified_against_ref,
+            "resolved_commit_sha": self.resolved_commit_sha,
+            "retrieved_at": self.retrieved_at,
+            "evidence": list(self.evidence),
             "limitation": self.limitation,
         }
 

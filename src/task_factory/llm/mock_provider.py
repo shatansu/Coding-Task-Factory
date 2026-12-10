@@ -26,6 +26,7 @@ class MockLLMProvider(LLMProvider):
         model: str = "mock-deterministic-v1",
         max_retries: int = 2,
         retry_backoff_seconds: float = 0.0,
+        default_max_output_tokens: int = 256,
         budget: LLMBudgetTracker | None = None,
         sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
@@ -35,6 +36,7 @@ class MockLLMProvider(LLMProvider):
             max_retries=max_retries,
             retry_backoff_seconds=retry_backoff_seconds,
             default_temperature=0.0,
+            default_max_output_tokens=default_max_output_tokens,
             budget=budget,
             sleep_fn=sleep_fn or (lambda _s: None),
         )

@@ -8,24 +8,31 @@ import time
 from uuid import uuid4
 
 from task_factory.analyzer.orchestrator import validate_analysis_output_dir
+from task_factory.command_runner import CommandRunner
 from task_factory.config import FactoryConfig
 from task_factory.discovery.capability_analyzer import (
     enrich_capabilities_with_llm,
     extract_deterministic_capabilities,
 )
 from task_factory.discovery.candidate_generator import (
+    compute_candidate_fingerprint,
     generate_candidate_batch,
     generate_initial_candidates,
+    validate_candidate_schema_and_area,
 )
 from task_factory.discovery.context_retriever import WorkspaceContextRetriever
 from task_factory.discovery.duplicate_detector import detect_duplicates
 from task_factory.discovery.evidence_validator import validate_and_repair_candidate_evidence
-from task_factory.discovery.feasibility_checker import assess_candidate_feasibility
+from task_factory.discovery.feasibility_checker import (
+    apply_semantic_feasibility_and_testability_review,
+    assess_candidate_feasibility,
+)
 from task_factory.discovery.models import (
     DISCOVERY_SCHEMA_VERSION,
     DiscoveryExecutionReport,
     DiscoveryRunMetadata,
     FeatureCandidate,
+    UpstreamVerificationSummary,
 )
 from task_factory.discovery.novelty_checker import (
     assess_candidates_novelty,
@@ -41,23 +48,42 @@ from task_factory.llm.base import LLMProvider
 from task_factory.llm.factory import create_llm_provider
 from task_factory.logging import get_logger, log_event
 from task_factory.repo_verifier import assert_repository_verified
-from task_factory.command_runner import CommandRunner
 from task_factory.workspace import create_isolated_workspace
 
 LOGGER = get_logger("task_factory.discovery.orchestrator")
 
 
-def _evaluate_candidate_pool(
-    candidates: list[FeatureCandidate],
+def _evaluate_new_candidates_incremental(
+    new_candidates: list[FeatureCandidate],
     *,
     profile: LoadedRepositoryProfile,
     retriever: WorkspaceContextRetriever,
     config: FactoryConfig,
     workspace_root: Path,
     llm_provider: LLMProvider,
-) -> list[FeatureCandidate]:
-    """Run evidence, novelty, feasibility, testability, duplicate, and scoring gates."""
-    for cand in candidates:
+    valid_areas: set[str],
+    module_to_area: dict[str, str],
+    cmd_runner: CommandRunner,
+    evaluated_fingerprints: set[str],
+) -> UpstreamVerificationSummary:
+    """Evaluate only newly generated or previously unevaluated candidates, avoiding repeated API work."""
+    to_evaluate: list[FeatureCandidate] = []
+    for cand in new_candidates:
+        if not cand.content_fingerprint:
+            cand.content_fingerprint = compute_candidate_fingerprint(cand)
+        if cand.content_fingerprint in evaluated_fingerprints and cand.evidence_validation is not None:
+            continue
+        to_evaluate.append(cand)
+
+    if not to_evaluate:
+        return build_upstream_summary(config.discovery)
+
+    for cand in to_evaluate:
+        validate_candidate_schema_and_area(
+            cand,
+            valid_areas=valid_areas,
+            module_to_area=module_to_area,
+        )
         cand.evidence_validation = validate_and_repair_candidate_evidence(
             cand,
             profile=profile,
@@ -72,24 +98,26 @@ def _evaluate_candidate_pool(
             profile=profile,
         )
 
-    assess_candidates_novelty(
-        candidates,
+    _, upstream_summary = assess_candidates_novelty(
+        to_evaluate,
         profile=profile,
         retriever=retriever,
         config=config.discovery,
         workspace_root=workspace_root,
         llm_provider=llm_provider,
+        runner=cmd_runner,
     )
-    detect_duplicates(
-        candidates,
+
+    apply_semantic_feasibility_and_testability_review(
+        to_evaluate,
+        retriever=retriever,
         config=config.discovery,
         llm_provider=llm_provider,
     )
-    score_and_gate_candidates(
-        candidates,
-        config=config.discovery,
-    )
-    return candidates
+
+    for cand in to_evaluate:
+        evaluated_fingerprints.add(cand.content_fingerprint)
+    return upstream_summary
 
 
 def run_discovery_pipeline(
@@ -165,6 +193,14 @@ def run_discovery_pipeline(
         )
 
         inventory = extract_deterministic_capabilities(profile, retriever)
+        det_caps = [c for c in inventory.capabilities if c.provenance == "deterministic_extraction"]
+        valid_areas = {c.area_id for c in (det_caps or inventory.capabilities)}
+        module_to_area = {
+            mod: c.area_id
+            for c in (det_caps or inventory.capabilities)
+            for mod in c.primary_modules
+        }
+
         if config.discovery.enable_llm_semantic_checks and provider.budget.remaining_requests > 2:
             inventory = enrich_capabilities_with_llm(
                 inventory,
@@ -179,23 +215,37 @@ def run_discovery_pipeline(
             target_pool_size=config.discovery.candidate_pool_size,
         )
 
-        _evaluate_candidate_pool(
-            all_candidates,
-            profile=profile,
-            retriever=retriever,
-            config=config,
-            workspace_root=workspace.repo_dir,
-            llm_provider=provider,
-        )
+        evaluated_fingerprints: set[str] = set()
+        pair_decision_cache: dict[tuple[str, str], tuple[bool, str]] = {}
 
+        if all_candidates:
+            upstream_summary = _evaluate_new_candidates_incremental(
+                all_candidates,
+                profile=profile,
+                retriever=retriever,
+                config=config,
+                workspace_root=workspace.repo_dir,
+                llm_provider=provider,
+                valid_areas=valid_areas,
+                module_to_area=module_to_area,
+                cmd_runner=cmd_runner,
+                evaluated_fingerprints=evaluated_fingerprints,
+            )
+
+        detect_duplicates(
+            all_candidates,
+            config=config.discovery,
+            llm_provider=provider,
+            pair_decision_cache=pair_decision_cache,
+        )
+        score_and_gate_candidates(all_candidates, config=config.discovery)
         selected, rejected, status = select_diverse_features(
             all_candidates,
             target_count=config.discovery.selected_count,
             source_analysis_status=profile.analysis_status,
         )
 
-        # Bounded regeneration rounds when < selected_count qualify or diversity falls short.
-        det_caps = [c for c in inventory.capabilities if c.provenance == "deterministic_extraction"]
+        # Bounded incremental regeneration when < selected_count qualify or diversity falls short.
         regeneration_rounds_used = 0
         for round_num in range(2, 2 + config.discovery.max_regeneration_rounds):
             distinct_selected_areas = {c.repository_area for c in selected}
@@ -231,14 +281,30 @@ def run_discovery_pipeline(
             regeneration_rounds_used += 1
             all_candidates.extend(new_batch)
 
-            _evaluate_candidate_pool(
-                all_candidates,
+            # Evaluate ONLY newly generated candidates incrementally, preserving existing assessments.
+            batch_upstream = _evaluate_new_candidates_incremental(
+                new_batch,
                 profile=profile,
                 retriever=retriever,
                 config=config,
                 workspace_root=workspace.repo_dir,
                 llm_provider=provider,
+                valid_areas=valid_areas,
+                module_to_area=module_to_area,
+                cmd_runner=cmd_runner,
+                evaluated_fingerprints=evaluated_fingerprints,
             )
+            if batch_upstream.configured:
+                upstream_summary = batch_upstream
+
+            # Cross-pool deduplication & selection preserving completed candidate evaluations.
+            detect_duplicates(
+                all_candidates,
+                config=config.discovery,
+                llm_provider=provider,
+                pair_decision_cache=pair_decision_cache,
+            )
+            score_and_gate_candidates(all_candidates, config=config.discovery)
             selected, rejected, status = select_diverse_features(
                 all_candidates,
                 target_count=config.discovery.selected_count,
@@ -251,11 +317,11 @@ def run_discovery_pipeline(
     if status == "insufficient_candidates":
         limitations.append(
             f"Only {len(selected)} of {config.discovery.selected_count} requested candidates passed all "
-            "mandatory evidence, novelty, feasibility, testability, duplicate, and quality gates."
+            "mandatory schema, evidence, novelty, feasibility, testability, duplicate, and quality gates."
         )
     if provider.budget.remaining_requests == 0:
         limitations.append(
-            f"LLM request budget ({provider.budget.max_requests}) was fully utilized during discovery."
+            f"LLM transport request budget ({provider.budget.max_requests}) was fully utilized during discovery."
         )
 
     finished_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")

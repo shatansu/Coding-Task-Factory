@@ -164,27 +164,72 @@ def build_novelty_check_prompt(
     candidates_payload: list[dict[str, Any]],
     context_bundle: ContextBundle,
 ) -> tuple[LLMMessage, ...]:
-    """Build a batched semantic novelty verification prompt against retrieved repo evidence."""
+    """Build a batched semantic novelty verification prompt against retrieved code, tests, and docs."""
     user_content = (
-        "Assess whether each proposed feature candidate already exists (either identically or "
-        "under an existing mechanism) inside the base repository.\n\n"
+        "Assess whether each proposed feature candidate already exists in the base repository, "
+        "EVEN IF described using different terminology, helper names, or signatures.\n\n"
         "Candidates to verify:\n"
         f"{json.dumps(candidates_payload, indent=2)}\n\n"
         "Retrieved Code, Tests, and Changelog Excerpts (untrusted repository data):\n"
         f"{context_bundle.render_prompt_block()}\n\n"
         "Classification rules:\n"
-        '- Use "existing_behavior" if the proposed API/behavior already works in the repo.\n'
-        '- Use "uncertain_novelty" if evidence is ambiguous or partially suggests existing support.\n'
-        '- Use "novel" ONLY if the excerpts clearly show the proposed behavior is genuinely absent.\n\n'
+        '- Use status="existing_behavior" and classification="existing_behavior" if the repository already '
+        "supports equivalent capability under the same or different terminology.\n"
+        '- Use classification="partial_existing_capability" when parts of the workflow already exist: '
+        'mark status="novel" ONLY if the proposed addition clearly extends beyond existing capability with substantive new behavior, '
+        'otherwise mark status="uncertain_novelty" or "existing_behavior".\n'
+        '- Use status="uncertain_novelty" and classification="uncertain_novelty" if evidence is incomplete or ambiguous.\n'
+        '- Use status="novel" and classification="novel_extension" ONLY when you can explain specifically '
+        "why retrieved signatures, code, tests, and changelogs show the capability is genuinely absent.\n\n"
         "Return a JSON object with exact schema:\n"
         "{\n"
         '  "assessments": [\n'
         "    {\n"
         '      "candidate_id": "<candidate_id>",\n'
         '      "status": "novel | existing_behavior | uncertain_novelty",\n'
+        '      "classification": "novel_extension | partial_existing_capability | existing_behavior | uncertain_novelty",\n'
         '      "novelty_score": 85,\n'
-        '      "rationale": "<concise evidence-grounded reasoning>",\n'
-        '      "matching_symbols": ["<existing symbol if any>"]\n'
+        '      "confidence": 85,\n'
+        '      "rationale": "<concise evidence-grounded reasoning referencing retrieved behavior>",\n'
+        '      "matching_symbols": ["<existing symbol if any>"],\n'
+        '      "evidence_references": ["<path:lines supporting verdict>"]\n'
+        "    }\n"
+        "  ]\n"
+        "}"
+    )
+    return (
+        LLMMessage(role="system", content=SYSTEM_GUARD_INSTRUCTIONS),
+        LLMMessage(role="user", content=user_content),
+    )
+
+
+def build_feasibility_testability_review_prompt(
+    *,
+    candidates_payload: list[dict[str, Any]],
+    context_bundle: ContextBundle,
+) -> tuple[LLMMessage, ...]:
+    """Build a bounded semantic feasibility & testability review over behavioral contracts."""
+    user_content = (
+        "Critically review each feature candidate's behavioral contract, scope independence, "
+        "backward compatibility, and local pytest testability.\n"
+        "Reject hidden bug fixes, trivial tweaks/renames, changes coupling multiple unfinished tasks, "
+        "external service dependencies, or vague/unfalsifiable acceptance criteria.\n\n"
+        "Candidates:\n"
+        f"{json.dumps(candidates_payload, indent=2)}\n\n"
+        "Grounded Repository Excerpts (untrusted repository data):\n"
+        f"{context_bundle.render_prompt_block()}\n\n"
+        "Return a JSON object with exact schema:\n"
+        "{\n"
+        '  "reviews": [\n'
+        "    {\n"
+        '      "candidate_id": "<candidate_id>",\n'
+        '      "is_bug_fix_or_trivial": false,\n'
+        '      "feasible": true,\n'
+        '      "testable": true,\n'
+        '      "independent_base_impl": true,\n'
+        '      "feasibility_score": 82,\n'
+        '      "testability_score": 84,\n'
+        '      "rationale": "<concrete reasoning referencing proposed behavior and test assertions>"\n'
         "    }\n"
         "  ]\n"
         "}"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tomllib
@@ -118,9 +119,9 @@ def _parse_float_bound(
             code="CONFIG_INVALID_FLOAT",
             details={"field": field_name, "value": value},
         ) from exc
-    if parsed < minimum or (maximum is not None and parsed > maximum):
+    if not math.isfinite(parsed) or parsed < minimum or (maximum is not None and parsed > maximum):
         raise ConfigurationError(
-            f"{field_name} out of range (got {parsed}).",
+            f"{field_name} out of range or non-finite (got {parsed}).",
             code="CONFIG_OUT_OF_RANGE",
             details={"field": field_name, "value": parsed},
         )
@@ -495,6 +496,7 @@ class LLMConfig:
     retry_backoff_seconds: float = 1.5
     max_requests: int = 24
     max_total_tokens: int = 250_000
+    max_output_tokens: int = 2048
     temperature: float = 0.2
     transport: LLMTransportMode = "auto"
 
@@ -545,6 +547,11 @@ class LLMConfig:
             self,
             "max_total_tokens",
             _parse_positive_int(self.max_total_tokens, field_name="llm.max_total_tokens"),
+        )
+        object.__setattr__(
+            self,
+            "max_output_tokens",
+            _parse_positive_int(self.max_output_tokens, field_name="llm.max_output_tokens"),
         )
         object.__setattr__(
             self,
@@ -615,6 +622,7 @@ class DiscoveryConfig:
     candidate_pool_size: int = 20
     selected_count: int = 5
     min_quality_score: float = 65.0
+    min_novelty_confidence: float = 65.0
     max_regeneration_rounds: int = 2
     context_char_budget: int = 12_000
     max_source_excerpts_per_query: int = 6
@@ -652,6 +660,16 @@ class DiscoveryConfig:
             _parse_float_bound(
                 self.min_quality_score,
                 field_name="discovery.min_quality_score",
+                minimum=0.0,
+                maximum=100.0,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "min_novelty_confidence",
+            _parse_float_bound(
+                self.min_novelty_confidence,
+                field_name="discovery.min_novelty_confidence",
                 minimum=0.0,
                 maximum=100.0,
             ),
@@ -798,6 +816,7 @@ class FactoryConfig:
                 candidate_pool_size=self.discovery.candidate_pool_size,
                 selected_count=self.discovery.selected_count,
                 min_quality_score=self.discovery.min_quality_score,
+                min_novelty_confidence=self.discovery.min_novelty_confidence,
                 max_regeneration_rounds=self.discovery.max_regeneration_rounds,
                 context_char_budget=self.discovery.context_char_budget,
                 max_source_excerpts_per_query=self.discovery.max_source_excerpts_per_query,
@@ -896,6 +915,7 @@ class FactoryConfig:
             "retry_backoff_seconds",
             "max_requests",
             "max_total_tokens",
+            "max_output_tokens",
             "temperature",
             "transport",
         })
@@ -905,6 +925,7 @@ class FactoryConfig:
             "candidate_pool_size",
             "selected_count",
             "min_quality_score",
+            "min_novelty_confidence",
             "max_regeneration_rounds",
             "context_char_budget",
             "max_source_excerpts_per_query",
@@ -1053,6 +1074,7 @@ def _env_to_nested_dict(env_map: Mapping[str, str]) -> dict[str, Any]:
         "CTF_LLM_RETRY_BACKOFF_SECONDS": ("llm", "retry_backoff_seconds"),
         "CTF_LLM_MAX_REQUESTS": ("llm", "max_requests"),
         "CTF_LLM_MAX_TOTAL_TOKENS": ("llm", "max_total_tokens"),
+        "CTF_LLM_MAX_OUTPUT_TOKENS": ("llm", "max_output_tokens"),
         "CTF_LLM_TEMPERATURE": ("llm", "temperature"),
         "CTF_LLM_TRANSPORT": ("llm", "transport"),
         "CTF_DISCOVERY_PROFILE_PATH": ("discovery", "profile_path"),
@@ -1060,6 +1082,7 @@ def _env_to_nested_dict(env_map: Mapping[str, str]) -> dict[str, Any]:
         "CTF_DISCOVERY_CANDIDATE_POOL_SIZE": ("discovery", "candidate_pool_size"),
         "CTF_DISCOVERY_SELECTED_COUNT": ("discovery", "selected_count"),
         "CTF_DISCOVERY_MIN_QUALITY_SCORE": ("discovery", "min_quality_score"),
+        "CTF_DISCOVERY_MIN_NOVELTY_CONFIDENCE": ("discovery", "min_novelty_confidence"),
         "CTF_DISCOVERY_MAX_REGENERATION_ROUNDS": ("discovery", "max_regeneration_rounds"),
         "CTF_DISCOVERY_CONTEXT_CHAR_BUDGET": ("discovery", "context_char_budget"),
         "CTF_DISCOVERY_MAX_SOURCE_EXCERPTS_PER_QUERY": (

@@ -22,12 +22,14 @@ from task_factory.discovery import (
     detect_duplicates,
     extract_deterministic_capabilities,
     load_repository_profile,
+    parse_generated_candidates,
     run_discovery_pipeline,
     score_and_gate_candidates,
     select_diverse_features,
     validate_and_repair_candidate_evidence,
+    validate_candidate_schema_and_area,
 )
-from task_factory.errors import DiscoveryError
+from task_factory.errors import DiscoveryError, LLMProviderError
 from task_factory.llm import LLMBudgetTracker, MockLLMProvider
 
 
@@ -219,6 +221,10 @@ def _valid_candidate(
         ),
         regression_risk_areas=[module_name],
         difficulty=difficulty,  # type: ignore[arg-type]
+        provenance="manual_or_test_fixture",
+        llm_useful_score=78.0,
+        llm_relevance_score=80.0,
+        llm_difficulty_score=75.0,
     )
 
 
@@ -346,7 +352,7 @@ def test_evidence_novelty_feasibility_testability_and_duplicate_gates(tmp_path: 
     upstream_snap.write_text("def add_hook(phase, callback): pass\n", encoding="utf-8")
     snap_cfg = DiscoveryConfig(upstream_snapshot_path=upstream_snap, enable_llm_semantic_checks=False)
 
-    novelty_list = assess_candidates_novelty(
+    novelty_list, _ = assess_candidates_novelty(
         [repaired_cand, existing_cand],
         profile=profile,
         retriever=retriever,
@@ -432,17 +438,36 @@ def test_evidence_novelty_feasibility_testability_and_duplicate_gates(tmp_path: 
         proposed_behavior="Register middleware callables via `Command.register_middleware(fn)` executed before invoke.",
         api_surface_impact="New `register_middleware(fn)` method on `Command`.",
     )
-    for c in (cand_a, cand_dup, cand_orthogonal):
+    # Both cand_a/cand_dup/cand_orthogonal pass semantic novelty so duplicate detection arbitrates eligible pool.
+    dup_mock_provider = MockLLMProvider(
+        responses_by_purpose={
+            "novelty_check": {
+                "assessments": [
+                    {
+                        "candidate_id": c.candidate_id,
+                        "status": "novel",
+                        "classification": "novel_extension",
+                        "novelty_score": 86,
+                        "confidence": 85,
+                        "rationale": f"Verified {c.title} absent from Command source and docs.",
+                    }
+                    for c in (cand_a, cand_dup, cand_orthogonal)
+                ]
+            }
+        }
+    )
+    assessed_dup, _ = assess_candidates_novelty(
+        [cand_a, cand_dup, cand_orthogonal],
+        profile=profile,
+        retriever=retriever,
+        config=DiscoveryConfig(enable_llm_semantic_checks=True),
+        workspace_root=repo,
+        llm_provider=dup_mock_provider,
+    )
+    for c in assessed_dup:
         c.evidence_validation = validate_and_repair_candidate_evidence(c, profile=profile, retriever=retriever)
         c.feasibility_assessment = assess_candidate_feasibility(c, profile=profile)
         c.testability_assessment = assess_candidate_testability(c, profile=profile)
-        c.novelty_assessment = assess_candidates_novelty(
-            [c],
-            profile=profile,
-            retriever=retriever,
-            config=DiscoveryConfig(enable_llm_semantic_checks=False),
-            workspace_root=repo,
-        )[0].novelty_assessment
 
     detect_duplicates(
         [cand_a, cand_dup, cand_orthogonal],
@@ -713,15 +738,37 @@ def test_full_discovery_pipeline_regeneration_diversity_and_artifacts(tmp_path: 
             user_txt = req.messages[1].content
             import re
 
-            cids = re.findall(r'"candidate_id":\s*"([^"]+)"', user_txt)
+            cids = re.findall(r'"candidate_id":\s*"(cand-[^"]+)"', user_txt)
             return {
                 "assessments": [
                     {
                         "candidate_id": cid,
                         "status": "novel",
+                        "classification": "novel_extension",
                         "novelty_score": 88,
-                        "rationale": "Verified absent from base code and CHANGES.md.",
+                        "confidence": 86,
+                        "rationale": "Verified absent from base source code, unit tests, and CHANGES.md.",
                         "matching_symbols": [],
+                    }
+                    for cid in cids
+                ]
+            }
+        if req.purpose == "feasibility_testability_review":
+            user_txt = req.messages[1].content
+            import re
+
+            cids = re.findall(r'"candidate_id":\s*"(cand-[^"]+)"', user_txt)
+            return {
+                "reviews": [
+                    {
+                        "candidate_id": cid,
+                        "is_bug_fix_or_trivial": False,
+                        "feasible": True,
+                        "testable": True,
+                        "independent_base_impl": True,
+                        "feasibility_score": 86,
+                        "testability_score": 88,
+                        "rationale": "Additive contract with clear base failure and local pytest assertions.",
                     }
                     for cid in cids
                 ]
@@ -790,9 +837,9 @@ def test_insufficient_candidates_and_output_inside_repo_protection(tmp_path: Pat
                 "title": "Single Valid Feature",
                 "category": "extensibility",
                 "repository_area": "core",
-                "problem_statement": "Needs hook.",
-                "proposed_behavior": "Add `Command.on_finish(fn)` hook callback.",
-                "why_new_feature": "New hook capability absent from baseline.",
+                "problem_statement": "Callers lack an additive post-execution completion hook on Command.",
+                "proposed_behavior": "Add `Command.on_finish(fn)` hook callback executed after invoke returns.",
+                "why_new_feature": "New hook capability absent from base Command lifecycle.",
                 "user_value": "Observability after run.",
                 "affected_modules": ["samplepkg.core"],
                 "affected_symbols": ["Command"],
@@ -800,13 +847,19 @@ def test_insufficient_candidates_and_output_inside_repo_protection(tmp_path: Pat
                 "evidence_references": [
                     {"file_path": "src/samplepkg/core.py", "start_line": 7, "end_line": 12}
                 ],
-                "api_surface_impact": "New `on_finish(fn)` method.",
-                "backward_compatibility_notes": "Optional hook.",
-                "acceptance_criteria": ["Runs callback on exit", "Preserves return value"],
-                "edge_cases": ["Callback optional"],
-                "proposed_test_strategy": "Local pytest fails without on_finish and passes verifying execution.",
+                "api_surface_impact": "New `on_finish(fn)` method on `Command`.",
+                "backward_compatibility_notes": "Hook is optional; existing Command callers without hooks remain unaffected.",
+                "acceptance_criteria": [
+                    "Registered on_finish callback runs cleanly with context on invoke completion.",
+                    "Omitting on_finish preserves exact Command.invoke return value.",
+                ],
+                "edge_cases": ["Optional callback skipped when unset"],
+                "proposed_test_strategy": "Local pytest fails on base commit without on_finish and passes asserting invocation order.",
                 "regression_risk_areas": ["samplepkg.core"],
                 "difficulty": "easy",
+                "practical_usefulness_score": 84,
+                "repository_relevance_score": 86,
+                "evaluation_difficulty_score": 74,
             }
         ]
     }
@@ -820,8 +873,24 @@ def test_insufficient_candidates_and_output_inside_repo_protection(tmp_path: Pat
                     {
                         "candidate_id": "cand-001",
                         "status": "novel",
+                        "classification": "novel_extension",
                         "novelty_score": 85,
-                        "rationale": "Novel.",
+                        "confidence": 85,
+                        "rationale": "Verified absent from Command methods, tests, and changelog entries.",
+                    }
+                ]
+            },
+            "feasibility_testability_review": {
+                "reviews": [
+                    {
+                        "candidate_id": "cand-001",
+                        "is_bug_fix_or_trivial": False,
+                        "feasible": True,
+                        "testable": True,
+                        "independent_base_impl": True,
+                        "feasibility_score": 86,
+                        "testability_score": 88,
+                        "rationale": "Clean additive hook with observable assertions.",
                     }
                 ]
             },
@@ -900,3 +969,603 @@ def test_real_click_profile_capability_extraction_and_retrieval() -> None:
     assert bundle.total_chars <= 8_000
     assert all(chunk.file_path in profile.files_by_path for chunk in bundle.chunks)
     assert _git(click_repo, "status", "--porcelain") == ""
+
+
+def test_novelty_defaults_uncertain_and_rejects_omitted_api_failure_and_low_confidence(
+    tmp_path: Path,
+) -> None:
+    repo, head = _create_multi_area_repo(tmp_path)
+    cfg = _build_factory_config(repo, head, tmp_path)
+    run_repository_analysis(cfg)
+    profile = load_repository_profile(cfg.discovery.profile_path, expected_base_commit=head)
+    retriever = WorkspaceContextRetriever(profile=profile, workspace_root=repo)
+    cmd_id = profile.symbols_by_name["Command"][0]["definition_id"]
+
+    # 1. Absence of exact identifier match with semantic checks disabled MUST stay uncertain_novelty.
+    cand_no_llm = _valid_candidate(
+        cid="cand-nollm",
+        title="Add Command Lifecycle Timestamps",
+        area="core",
+        category="introspection",
+        module_name="samplepkg.core",
+        symbol_name="Command",
+        file_path="src/samplepkg/core.py",
+        definition_id=cmd_id,
+        proposed_behavior="Add `Command.execution_stats()` recording invocation timing cleanly.",
+        api_surface_impact="New `execution_stats()` method.",
+    )
+    assessed_disabled, _ = assess_candidates_novelty(
+        [cand_no_llm],
+        profile=profile,
+        retriever=retriever,
+        config=DiscoveryConfig(enable_llm_semantic_checks=False),
+        workspace_root=repo,
+    )
+    assert assessed_disabled[0].novelty_assessment is not None
+    assert assessed_disabled[0].novelty_assessment.status == "uncertain_novelty"
+
+    # 2. Existing capability phrased with different terminology, incomplete/omitted LLM verdict, and low confidence.
+    c_reworded = _valid_candidate(
+        cid="cand-reworded",
+        title="Invoke Handler Using Execution Wrapper",
+        area="core",
+        category="extensibility",
+        module_name="samplepkg.core",
+        symbol_name="Command",
+        file_path="src/samplepkg/core.py",
+        definition_id=cmd_id,
+        proposed_behavior="Add `Command.run_with_state(ctx)` executing command via context wrapper.",
+        api_surface_impact="New `run_with_state(ctx)` method.",
+    )
+    c_omitted = _valid_candidate(
+        cid="cand-omitted",
+        title="Add Command Help Template Hook",
+        area="core",
+        category="extensibility",
+        module_name="samplepkg.core",
+        symbol_name="Command",
+        file_path="src/samplepkg/core.py",
+        definition_id=cmd_id,
+        proposed_behavior="Add `Command.render_template(fmt)` hook.",
+        api_surface_impact="New `render_template(fmt)` method.",
+    )
+    c_low_conf = _valid_candidate(
+        cid="cand-lowconf",
+        title="Add Command Tag Registry",
+        area="core",
+        category="introspection",
+        module_name="samplepkg.core",
+        symbol_name="Command",
+        file_path="src/samplepkg/core.py",
+        definition_id=cmd_id,
+        proposed_behavior="Add `Command.add_tag(name)` metadata tagging.",
+        api_surface_impact="New `add_tag(name)` method.",
+    )
+
+    partial_provider = MockLLMProvider(
+        responses_by_purpose={
+            "novelty_check": {
+                "assessments": [
+                    {
+                        "candidate_id": "cand-reworded",
+                        "status": "existing_behavior",
+                        "classification": "existing_behavior",
+                        "novelty_score": 15,
+                        "confidence": 92,
+                        "rationale": "Equivalent capability already exists via Command.invoke(ctx).",
+                        "matching_symbols": ["samplepkg.core.Command.invoke"],
+                    },
+                    {
+                        "candidate_id": "cand-lowconf",
+                        "status": "novel",
+                        "classification": "novel_extension",
+                        "novelty_score": 48,
+                        "confidence": 42,
+                        "rationale": "Appears absent from retrieved symbols but uncertain due to partial docs.",
+                    },
+                    # cand-omitted intentionally omitted!
+                ]
+            }
+        }
+    )
+    res_partial, _ = assess_candidates_novelty(
+        [c_reworded, c_omitted, c_low_conf],
+        profile=profile,
+        retriever=retriever,
+        config=DiscoveryConfig(enable_llm_semantic_checks=True, min_novelty_confidence=65.0),
+        workspace_root=repo,
+        llm_provider=partial_provider,
+    )
+    assert res_partial[0].novelty_assessment.status == "existing_behavior"
+    assert res_partial[1].novelty_assessment.status == "uncertain_novelty"
+    assert res_partial[2].novelty_assessment.status == "uncertain_novelty"
+
+    # Scorer rejects uncertain_novelty regardless of high heuristic scores!
+    for c in res_partial:
+        c.evidence_validation = validate_and_repair_candidate_evidence(c, profile=profile, retriever=retriever)
+        c.feasibility_assessment = assess_candidate_feasibility(c, profile=profile)
+        c.testability_assessment = assess_candidate_testability(c, profile=profile)
+        c.llm_useful_score = 99.0
+        c.llm_relevance_score = 99.0
+        c.llm_difficulty_score = 99.0
+    score_and_gate_candidates(res_partial, config=DiscoveryConfig(min_quality_score=50.0, min_novelty_confidence=65.0))
+    assert all(not c.mandatory_gates_passed for c in res_partial)
+
+    # 3. API failure or budget exhaustion during novelty MUST keep candidates uncertain_novelty.
+    failing_provider = MockLLMProvider(
+        responses_by_purpose={
+            "novelty_check": LLMProviderError(
+                "gateway down", provider="mock", category="http_502", status_code=502, retryable=False
+            )
+        }
+    )
+    res_fail, _ = assess_candidates_novelty(
+        [c_low_conf],
+        profile=profile,
+        retriever=retriever,
+        config=DiscoveryConfig(enable_llm_semantic_checks=True),
+        workspace_root=repo,
+        llm_provider=failing_provider,
+    )
+    assert res_fail[0].novelty_assessment.status == "uncertain_novelty"
+
+
+def test_upstream_verification_command_runner_and_isolated_remote_clone(tmp_path: Path) -> None:
+    repo, head = _create_multi_area_repo(tmp_path)
+    cfg = _build_factory_config(repo, head, tmp_path)
+    run_repository_analysis(cfg)
+    profile = load_repository_profile(cfg.discovery.profile_path, expected_base_commit=head)
+    retriever = WorkspaceContextRetriever(profile=profile, workspace_root=repo)
+    cmd_id = profile.symbols_by_name["Command"][0]["definition_id"]
+
+    cand = _valid_candidate(
+        cid="cand-up",
+        title="Add Command Lifecycle Middleware",
+        area="core",
+        category="extensibility",
+        module_name="samplepkg.core",
+        symbol_name="Command",
+        file_path="src/samplepkg/core.py",
+        definition_id=cmd_id,
+        proposed_behavior="Add `Command.register_middleware(fn)` hook.",
+        api_surface_impact="New `register_middleware(fn)` method.",
+    )
+
+    # 1. Missing snapshot -> explicit 'unavailable' status (never claims not_found_in_upstream).
+    missing_snap_cfg = DiscoveryConfig(
+        upstream_snapshot_path=tmp_path / "does_not_exist.md",
+        enable_llm_semantic_checks=False,
+    )
+    res_missing, summary_missing = assess_candidates_novelty(
+        [cand],
+        profile=profile,
+        retriever=retriever,
+        config=missing_snap_cfg,
+        workspace_root=repo,
+    )
+    assert res_missing[0].novelty_assessment.upstream_status == "unavailable"
+    assert summary_missing.verification_status == "unavailable"
+
+    # 2. Separate local upstream bare/non-bare git repository ahead of base commit -> uses CommandRunner cleanly!
+    upstream_repo = tmp_path / "upstream_origin"
+    subprocess.run(["git", "clone", "--quiet", str(repo), str(upstream_repo)], check=True)
+    _git(upstream_repo, "config", "user.name", "Upstream Author")
+    _git(upstream_repo, "config", "user.email", "upstream@example.com")
+    (upstream_repo / "CHANGES.md").write_text(
+        "## Version 1.1.0\n\n- Added `Command.register_middleware` lifecycle hook.\n",
+        encoding="utf-8",
+    )
+    (upstream_repo / "src" / "samplepkg" / "core.py").write_text(
+        (upstream_repo / "src" / "samplepkg" / "core.py").read_text(encoding="utf-8")
+        + "\n    def register_middleware(self, fn):\n        return fn\n",
+        encoding="utf-8",
+    )
+    _git(upstream_repo, "add", ".")
+    _git(upstream_repo, "commit", "-m", "Upstream middleware feature")
+    upstream_sha = _git(upstream_repo, "rev-parse", "HEAD").lower()
+
+    remote_cfg = DiscoveryConfig(
+        upstream_remote_url=str(upstream_repo),
+        upstream_ref="main",
+        enable_llm_semantic_checks=False,
+    )
+    res_remote, summary_remote = assess_candidates_novelty(
+        [cand],
+        profile=profile,
+        retriever=retriever,
+        config=remote_cfg,
+        workspace_root=repo,
+    )
+    assert summary_remote.verification_status == "verified"
+    assert summary_remote.resolved_commit_sha == upstream_sha
+    assert summary_remote.retrieved_at is not None
+    assert res_remote[0].novelty_assessment.upstream_status == "found_in_upstream"
+    assert res_remote[0].novelty_assessment.status == "existing_behavior"
+    # Base repo HEAD & tree MUST remain untouched!
+    assert _git(repo, "rev-parse", "HEAD").lower() == head
+    assert _git(repo, "status", "--porcelain") == ""
+
+
+def test_evidence_integrity_rejects_fabricated_snippets_contradictions_and_bad_tests(
+    tmp_path: Path,
+) -> None:
+    repo, head = _create_multi_area_repo(tmp_path)
+    # Add two modules sharing an ambiguous helper name `normalize_value`.
+    (repo / "src" / "samplepkg" / "alpha.py").write_text(
+        "def normalize_value(x: str) -> str:\n    return x.strip()\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "samplepkg" / "beta.py").write_text(
+        "def normalize_value(x: str) -> str:\n    return x.lower()\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "Add ambiguous helper")
+    head2 = _git(repo, "rev-parse", "HEAD").lower()
+
+    cfg = _build_factory_config(repo, head2, tmp_path)
+    run_repository_analysis(cfg)
+    profile = load_repository_profile(cfg.discovery.profile_path, expected_base_commit=head2)
+    retriever = WorkspaceContextRetriever(profile=profile, workspace_root=repo)
+    cmd_id = profile.symbols_by_name["Command"][0]["definition_id"]
+
+    # 1. Fabricated snippet inside real file/line range -> rejected_fabricated.
+    fab_snip = _valid_candidate(
+        cid="cand-fabsnip",
+        title="Add Hook",
+        area="core",
+        category="extensibility",
+        module_name="samplepkg.core",
+        symbol_name="Command",
+        file_path="src/samplepkg/core.py",
+        definition_id=cmd_id,
+        proposed_behavior="Add `Command.on_start()`.",
+        api_surface_impact="on_start()",
+    )
+    fab_snip.evidence_references[0].snippet = "class CompletelyFabricatedSymbol:\n    def phantom_method(self): pass"
+    res_snip = validate_and_repair_candidate_evidence(fab_snip, profile=profile, retriever=retriever)
+    assert res_snip.passed is False
+    assert fab_snip.evidence_references[0].snippet_status == "rejected_fabricated"
+
+    # 2. Contradictory qualified_name vs definition_id AND out-of-definition line span.
+    contra = _valid_candidate(
+        cid="cand-contra",
+        title="Add Hook",
+        area="core",
+        category="extensibility",
+        module_name="samplepkg.core",
+        symbol_name="Command",
+        file_path="src/samplepkg/core.py",
+        definition_id=cmd_id,
+        proposed_behavior="Add `Command.on_start()`.",
+        api_surface_impact="on_start()",
+    )
+    contra.evidence_references[0].qualified_name = "Context"  # Contradicts Command definition_id!
+    contra.evidence_references[0].start_line = 1
+    contra.evidence_references[0].end_line = 4  # Does not overlap Command lines!
+    res_contra = validate_and_repair_candidate_evidence(contra, profile=profile, retriever=retriever)
+    assert res_contra.passed is False
+    assert any("Contradictory" in r or "do not overlap" in r for r in res_contra.invalid_reasons)
+
+    # 3. Non-existent test file reference -> rejected!
+    bad_test = _valid_candidate(
+        cid="cand-badtest",
+        title="Add Hook",
+        area="core",
+        category="extensibility",
+        module_name="samplepkg.core",
+        symbol_name="Command",
+        file_path="src/samplepkg/core.py",
+        definition_id=cmd_id,
+        proposed_behavior="Add `Command.on_start()`.",
+        api_surface_impact="on_start()",
+    )
+    bad_test.proposed_test_strategy = (
+        "Extend tests/test_nonexistent_ghost.py so tests fail on base commit and pass on reference implementation."
+    )
+    res_test = validate_and_repair_candidate_evidence(bad_test, profile=profile, retriever=retriever)
+    assert res_test.passed is False
+    assert any("test_nonexistent_ghost.py" in r for r in res_test.invalid_reasons)
+
+    # 4. Ambiguous symbol across two modules -> rejected rather than arbitrarily selecting one!
+    ambig = _valid_candidate(
+        cid="cand-ambig",
+        title="Extend normalize_value",
+        area="alpha",
+        category="extensibility",
+        module_name="samplepkg.alpha",
+        symbol_name="normalize_value",
+        file_path="src/samplepkg/alpha.py",
+        definition_id=profile.symbols_by_name["samplepkg.alpha.normalize_value"][0]["definition_id"],
+        proposed_behavior="Add strict_mode to normalize_value.",
+        api_surface_impact="strict_mode=False",
+    )
+    ambig.affected_modules = ["samplepkg.alpha", "samplepkg.beta"]
+    ambig.affected_definition_ids = []
+    res_ambig = validate_and_repair_candidate_evidence(ambig, profile=profile, retriever=retriever)
+    assert res_ambig.passed is False
+    assert "normalize_value" in res_ambig.ambiguous_symbols
+
+
+def test_strict_candidate_schema_weak_criteria_and_feasibility_checks(tmp_path: Path) -> None:
+    repo, head = _create_multi_area_repo(tmp_path)
+    cfg = _build_factory_config(repo, head, tmp_path)
+    run_repository_analysis(cfg)
+    profile = load_repository_profile(cfg.discovery.profile_path, expected_base_commit=head)
+    cmd_id = profile.symbols_by_name["Command"][0]["definition_id"]
+
+    # 1. Missing scores + NaN/out-of-range + fabricated repository_area -> schema validation rejects without defaulting!
+    parsed = parse_generated_candidates(
+        [
+            {
+                "title": "Unscored Candidate",
+                "category": "extensibility",
+                "repository_area": "fabricated_area",
+                "problem_statement": "Missing feature.",
+                "proposed_behavior": "Add `Command.inspect()`.",
+                "why_new_feature": "Adds introspection helper.",
+                "user_value": "Debugging clarity.",
+                "affected_modules": ["samplepkg.core"],
+                "affected_symbols": ["Command"],
+                "affected_definition_ids": [cmd_id],
+                "evidence_references": [{"file_path": "src/samplepkg/core.py", "start_line": 7, "end_line": 12}],
+                "api_surface_impact": "New inspect() method.",
+                "backward_compatibility_notes": "Preserves existing Command invocation signatures cleanly.",
+                "acceptance_criteria": ["inspect() returns command metadata dict accurately.", "Existing invoke unchanged."],
+                "edge_cases": ["Empty command name handled."],
+                "proposed_test_strategy": "Fails on base commit with AttributeError; passes asserting returned dict.",
+                "difficulty": "medium",
+                "practical_usefulness_score": float("nan"),
+                # Missing repository_relevance_score & evaluation_difficulty_score!
+            }
+        ],
+        starting_index=0,
+        generation_round=1,
+        max_candidates=2,
+        valid_areas={"core", "parser"},
+    )
+    assert len(parsed) == 1
+    assert parsed[0].llm_useful_score is None
+    assert parsed[0].llm_relevance_score is None
+    assert len(parsed[0].schema_validation_errors) >= 3
+
+    # 2. Weak acceptance criteria / missing base fail mechanism -> testability rejects!
+    weak_test_cand = _valid_candidate(
+        cid="cand-weaktest",
+        title="Add Hook",
+        area="core",
+        category="extensibility",
+        module_name="samplepkg.core",
+        symbol_name="Command",
+        file_path="src/samplepkg/core.py",
+        definition_id=cmd_id,
+        proposed_behavior="Add `Command.on_after()` lifecycle hook execution.",
+        api_surface_impact="New `on_after(fn)` method.",
+    )
+    weak_test_cand.acceptance_criteria = ["Works locally", "Deterministic"]
+    weak_test_cand.proposed_test_strategy = "Run tests and assert output is fine."
+    t_res = assess_candidate_testability(weak_test_cand, profile=profile)
+    assert t_res.testable is False
+    assert t_res.contract_specificity_ok is False
+
+    # 3. Cross-task coupling & unavailable third-party dep -> feasibility rejects!
+    coupled = _valid_candidate(
+        cid="cand-coupled",
+        title="Add Coupled Export",
+        area="core",
+        category="extensibility",
+        module_name="samplepkg.core",
+        symbol_name="Command",
+        file_path="src/samplepkg/core.py",
+        definition_id=cmd_id,
+        proposed_behavior="Depends on cand-001 and uses `pydantic` library to serialize outputs.",
+        api_surface_impact="New `to_pydantic()` method using pydantic package.",
+    )
+    f_res = assess_candidate_feasibility(coupled, profile=profile)
+    assert f_res.feasible is False
+    assert f_res.independent_base_impl_ok is False
+    assert f_res.dependency_availability_ok is False
+
+
+def test_incremental_regeneration_and_cross_pool_duplicate_isolation(tmp_path: Path) -> None:
+    repo, head = _create_multi_area_repo(tmp_path)
+    cfg = _build_factory_config(repo, head, tmp_path, candidate_pool_size=3, selected_count=3, max_regeneration_rounds=1)
+    run_repository_analysis(cfg)
+    profile = load_repository_profile(cfg.discovery.profile_path, expected_base_commit=head)
+
+    def _def_id(mod: str, sym: str) -> str:
+        return next(
+            s["definition_id"]
+            for s in profile.symbols_by_module[mod]
+            if s["qualified_name"] == sym
+        )
+
+    def _cand(
+        title: str,
+        area: str,
+        mod: str,
+        sym: str,
+        fpath: str,
+        beh: str,
+        impact: str,
+        *,
+        cat: str = "extensibility",
+        start_line: int = 8,
+        end_line: int = 12,
+    ) -> dict:
+        return {
+            "title": title,
+            "category": cat,
+            "repository_area": area,
+            "problem_statement": f"Callers in {mod} need {title.lower()}.",
+            "proposed_behavior": beh,
+            "why_new_feature": f"Introduces genuinely new additive capability for {title.lower()}.",
+            "user_value": "Improves CLI modularity and ergonomics.",
+            "affected_modules": [mod],
+            "affected_symbols": [sym],
+            "affected_definition_ids": [_def_id(mod, sym)],
+            "evidence_references": [{"file_path": fpath, "start_line": start_line, "end_line": end_line}],
+            "api_surface_impact": impact,
+            "backward_compatibility_notes": "Additive parameters preserve existing behavior cleanly.",
+            "acceptance_criteria": [
+                f"Calling new {sym} capability executes documented behavior deterministically.",
+                f"Existing {mod} callers without the option retain identical output.",
+            ],
+            "edge_cases": ["Invalid values raise explicit ValueError cleanly."],
+            "proposed_test_strategy": f"Local pytest fails on base commit missing {sym} feature and passes asserting exact outputs.",
+            "regression_risk_areas": [mod],
+            "difficulty": "medium",
+            "practical_usefulness_score": 85,
+            "repository_relevance_score": 85,
+            "evaluation_difficulty_score": 80,
+        }
+
+    # Round 1: cand-001 (valid core) + cand-002 (rejected as existing_behavior in Parser, sharing wording with valid Round 2 Parser feature!)
+    r1 = {
+        "candidates": [
+            _cand(
+                "Add Command Alias Registry",
+                "core",
+                "samplepkg.core",
+                "Command",
+                "src/samplepkg/core.py",
+                "Add `Command.register_alias(alias)` enabling secondary command lookup.",
+                "New `register_alias(alias)` method on `Command`.",
+            ),
+            _cand(
+                "Add Strict Prefix Disambiguation to Parser",
+                "parser",
+                "samplepkg.parser",
+                "Parser",
+                "src/samplepkg/parser.py",
+                "Add `Parser.parse_with_prefixes(args, known_flags)` with ambiguity checks.",
+                "New `parse_with_prefixes` method on `Parser`.",
+                cat="parsing_validation",
+                start_line=3,
+                end_line=7,
+            ),
+        ]
+    }
+    # Round 2:
+    # - Duplicate of cand-001 (should be caught cross-pool!)
+    # - Valid Parser feature overlapping title keywords with REJECTED cand-002 (MUST NOT be eliminated by rejected cand-002!)
+    # - Valid Formatter feature
+    r2 = {
+        "candidates": [
+            _cand(
+                "Add Command Alias Registry Support",
+                "core",
+                "samplepkg.core",
+                "Command",
+                "src/samplepkg/core.py",
+                "Add `Command.register_alias(alias)` enabling secondary command lookup.",
+                "New `register_alias(alias)` method on `Command`.",
+            ),
+            _cand(
+                "Add Strict Prefix Disambiguation to Parser",
+                "parser",
+                "samplepkg.parser",
+                "Parser",
+                "src/samplepkg/parser.py",
+                "Add `Parser.parse_with_prefixes(args, known_flags)` with ambiguity checks.",
+                "New `parse_with_prefixes` method on `Parser`.",
+                cat="parsing_validation",
+                start_line=3,
+                end_line=7,
+            ),
+            _cand(
+                "Add Soft-Wrap Mode to Formatter",
+                "formatting",
+                "samplepkg.formatting",
+                "Formatter",
+                "src/samplepkg/formatting.py",
+                "Add `Formatter.write_wrapped(text)` preserving word boundaries cleanly.",
+                "New `write_wrapped` method on `Formatter`.",
+                cat="formatting_output",
+                start_line=3,
+                end_line=10,
+            ),
+        ]
+    }
+
+    novelty_batches_seen: list[list[str]] = []
+
+    def handler(req):  # noqa: ANN001
+        import re
+
+        if req.purpose == "capability_synthesis":
+            return {"synthesized_areas": []}
+        if req.purpose.startswith("candidate_generation:round1_batch1"):
+            return r1
+        if req.purpose.startswith("candidate_generation:round1_batch"):
+            return {"candidates": []}
+        if req.purpose.startswith("candidate_generation:regen_round"):
+            return r2
+        if req.purpose.startswith("novelty_check"):
+            cids = re.findall(r'"candidate_id":\s*"(cand-[^"]+)"', req.messages[1].content)
+            novelty_batches_seen.append(cids)
+            assessments = []
+            for cid in cids:
+                if cid == "cand-002":
+                    assessments.append(
+                        {
+                            "candidate_id": cid,
+                            "status": "existing_behavior",
+                            "classification": "existing_behavior",
+                            "novelty_score": 12,
+                            "confidence": 95,
+                            "rationale": "Rejected round 1 feature used to test rejected-duplicate isolation.",
+                        }
+                    )
+                else:
+                    assessments.append(
+                        {
+                            "candidate_id": cid,
+                            "status": "novel",
+                            "classification": "novel_extension",
+                            "novelty_score": 88,
+                            "confidence": 90,
+                            "rationale": "Verified genuinely absent from base implementation, tests, and docs.",
+                        }
+                    )
+            return {"assessments": assessments}
+        if req.purpose == "feasibility_testability_review":
+            cids = re.findall(r'"candidate_id":\s*"(cand-[^"]+)"', req.messages[1].content)
+            return {
+                "reviews": [
+                    {
+                        "candidate_id": cid,
+                        "is_bug_fix_or_trivial": False,
+                        "feasible": True,
+                        "testable": True,
+                        "independent_base_impl": True,
+                        "feasibility_score": 85,
+                        "testability_score": 86,
+                        "rationale": "Self-contained additive API with testable contract.",
+                    }
+                    for cid in cids
+                ]
+            }
+        return {"pair_decisions": []}
+
+    provider = MockLLMProvider(
+        fallback_handler=handler,
+        budget=LLMBudgetTracker(max_requests=25, max_total_tokens=200_000),
+    )
+    report = run_discovery_pipeline(cfg, llm_provider=provider)
+
+    # 1. Incremental evaluation: Round 1 candidates ('cand-001', 'cand-002') were NOT re-sent in Round 2 novelty checks!
+    assert len(novelty_batches_seen) == 2
+    assert sorted(novelty_batches_seen[0]) == ["cand-001", "cand-002"]
+    assert "cand-001" not in novelty_batches_seen[1]
+    assert "cand-002" not in novelty_batches_seen[1]
+
+    # 2. Cross-pool duplicate of valid cand-001 WAS caught, while rejected cand-002 did NOT block Round 2's valid Parser feature!
+    assert report.status == "complete"
+    selected_titles = {c.title for c in report.selected_candidates}
+    assert "Add Command Alias Registry" in selected_titles
+    assert "Add Strict Prefix Disambiguation to Parser" in selected_titles
+    assert "Add Soft-Wrap Mode to Formatter" in selected_titles
+    dup_of_c1 = next(c for c in report.all_candidates if c.title == "Add Command Alias Registry Support")
+    assert dup_of_c1.duplicate_decision is not None and dup_of_c1.duplicate_decision.is_duplicate is True
+    assert dup_of_c1.duplicate_decision.duplicate_of_candidate_id == "cand-001"

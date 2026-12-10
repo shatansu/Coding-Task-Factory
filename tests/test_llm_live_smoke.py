@@ -1,4 +1,4 @@
-"""Separately identifiable live-provider smoke test (skipped cleanly without credentials)."""
+"""Explicitly opt-in live LLM smoke test (never runs during normal pytest runs)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import pytest
 from task_factory.config import LLMConfig
 from task_factory.llm import LLMMessage, LLMRequest, create_llm_provider
 
+_OPT_IN = os.environ.get("CTF_RUN_LIVE_LLM_TESTS", "").strip() == "1"
 _HAS_OPENAI = bool(os.environ.get("OPENAI_API_KEY", "").strip())
 _HAS_GEMINI = bool(
     os.environ.get("GEMINI_API_KEY", "").strip()
@@ -16,9 +17,13 @@ _HAS_GEMINI = bool(
 )
 
 
+@pytest.mark.live_llm
 @pytest.mark.skipif(
-    not (_HAS_OPENAI or _HAS_GEMINI),
-    reason="Real LLM live-provider smoke test requires OPENAI_API_KEY or GEMINI_API_KEY/GOOGLE_API_KEY.",
+    not (_OPT_IN and (_HAS_OPENAI or _HAS_GEMINI)),
+    reason=(
+        "Explicitly opt-in live LLM test skipped unless CTF_RUN_LIVE_LLM_TESTS=1 "
+        "and OPENAI_API_KEY or GEMINI_API_KEY/GOOGLE_API_KEY is set."
+    ),
 )
 def test_live_provider_json_smoke() -> None:
     provider_name = "openai" if _HAS_OPENAI else "gemini"
@@ -27,6 +32,7 @@ def test_live_provider_json_smoke() -> None:
             provider=provider_name,
             max_requests=2,
             max_total_tokens=2_000,
+            max_output_tokens=256,
             timeout_seconds=30,
         )
     )

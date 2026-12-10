@@ -4,14 +4,20 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import re
 import time
 from typing import Any
 
 from task_factory.errors import LLMProviderError
-from task_factory.llm.models import LLMBudgetTracker, LLMRequest, LLMResponse, TokenUsage
+from task_factory.llm.models import (
+    LLMBudgetTracker,
+    LLMRequest,
+    LLMResponse,
+    TokenUsage,
+    estimate_token_count,
+)
 from task_factory.logging import get_logger, log_event
 
 LOGGER = get_logger("task_factory.llm")
@@ -157,7 +163,7 @@ class RawTransportResponse:
 
 
 class LLMProvider(ABC):
-    """Provider-independent interface enforcing budgets, retries, and response validation."""
+    """Provider-independent interface enforcing strict reservations, retries, and validation."""
 
     provider_name: str = "base"
 
@@ -169,6 +175,7 @@ class LLMProvider(ABC):
         max_retries: int = 2,
         retry_backoff_seconds: float = 1.5,
         default_temperature: float = 0.2,
+        default_max_output_tokens: int = 2048,
         budget: LLMBudgetTracker | None = None,
         sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
@@ -177,6 +184,7 @@ class LLMProvider(ABC):
         self.max_retries = max_retries
         self.retry_backoff_seconds = retry_backoff_seconds
         self.default_temperature = default_temperature
+        self.default_max_output_tokens = max(1, int(default_max_output_tokens))
         self.budget = budget or LLMBudgetTracker(max_requests=24, max_total_tokens=250_000)
         self._sleep_fn = sleep_fn or time.sleep
 
@@ -187,16 +195,22 @@ class LLMProvider(ABC):
         return self.retry_backoff_seconds * (2 ** max(0, attempt - 1))
 
     def generate(self, request: LLMRequest) -> LLMResponse:
-        """Execute a budgeted, retry-controlled request and validate JSON when required."""
-        self.budget.check_before_request(
-            provider=self.provider_name,
-            purpose=request.purpose,
-            estimated_input_tokens=request.estimated_input_tokens(),
-        )
+        """Execute a budgeted, retry-controlled request preserving strict transport limits."""
         model = request.model or self.default_model
         temperature = (
             request.temperature if request.temperature is not None else self.default_temperature
         )
+        effective_max_output = (
+            request.max_output_tokens
+            if request.max_output_tokens is not None
+            else self.default_max_output_tokens
+        )
+        effective_request = (
+            request
+            if request.max_output_tokens is not None
+            else replace(request, max_output_tokens=effective_max_output)
+        )
+        est_input = effective_request.estimated_input_tokens()
 
         max_attempts = max(1, self.max_retries + 1)
         started = time.monotonic()
@@ -204,25 +218,48 @@ class LLMProvider(ABC):
         cumulative_usage = TokenUsage()
 
         for attempt in range(1, max_attempts + 1):
+            reserved_tokens = self.budget.reserve_attempt(
+                provider=self.provider_name,
+                purpose=effective_request.purpose,
+                estimated_input_tokens=est_input,
+                reserved_output_tokens=effective_max_output,
+                is_retry=(attempt > 1),
+            )
+            reconciled = False
             try:
-                raw = self._invoke_transport(request, model=model, temperature=temperature)
+                raw = self._invoke_transport(
+                    effective_request,
+                    model=model,
+                    temperature=temperature,
+                )
+                est_output = estimate_token_count(raw.content) or effective_max_output
+                attempt_usage = self.budget.reconcile_attempt(
+                    purpose=effective_request.purpose,
+                    reserved_tokens=reserved_tokens,
+                    actual_usage=raw.usage,
+                    fallback_input_tokens=est_input,
+                    fallback_output_tokens=est_output,
+                    failed=False,
+                )
+                reconciled = True
+
                 cumulative_usage = TokenUsage.from_counts(
-                    input_tokens=cumulative_usage.input_tokens + raw.usage.input_tokens,
-                    output_tokens=cumulative_usage.output_tokens + raw.usage.output_tokens,
-                    total_tokens=cumulative_usage.total_tokens + raw.usage.total_tokens,
-                    estimated=raw.usage.estimated,
+                    input_tokens=cumulative_usage.input_tokens + attempt_usage.input_tokens,
+                    output_tokens=cumulative_usage.output_tokens + attempt_usage.output_tokens,
+                    total_tokens=cumulative_usage.total_tokens + attempt_usage.total_tokens,
+                    estimated=cumulative_usage.estimated or attempt_usage.estimated,
                 )
 
                 parsed_json: dict[str, Any] | list[Any] | None = None
-                if request.response_format == "json":
+                if effective_request.response_format == "json":
                     parsed_json = extract_json_payload(
                         raw.content,
-                        required_keys=request.json_required_keys,
+                        required_keys=effective_request.json_required_keys,
                         provider=self.provider_name,
-                        purpose=request.purpose,
+                        purpose=effective_request.purpose,
                     )
 
-                self.budget.record(purpose=request.purpose, usage=cumulative_usage)
+                self.budget.finish_logical_request(purpose=effective_request.purpose)
                 latency_ms = (time.monotonic() - started) * 1000.0
                 log_event(
                     LOGGER,
@@ -231,10 +268,11 @@ class LLMProvider(ABC):
                     "LLM request completed.",
                     provider=self.provider_name,
                     model=raw.model,
-                    purpose=request.purpose,
+                    purpose=effective_request.purpose,
                     attempts=attempt,
                     latency_ms=round(latency_ms, 2),
                     total_tokens=cumulative_usage.total_tokens,
+                    estimated_usage=cumulative_usage.estimated,
                     transport=raw.transport,
                 )
                 return LLMResponse(
@@ -250,10 +288,19 @@ class LLMProvider(ABC):
                     transport=raw.transport,
                 )
             except LLMProviderError as exc:
+                if not reconciled:
+                    self.budget.reconcile_attempt(
+                        purpose=effective_request.purpose,
+                        reserved_tokens=reserved_tokens,
+                        actual_usage=None,
+                        fallback_input_tokens=est_input,
+                        fallback_output_tokens=0,
+                        failed=True,
+                    )
+
                 last_error = exc
                 if not exc.retryable or attempt >= max_attempts:
-                    if cumulative_usage.total_tokens > 0:
-                        self.budget.record(purpose=request.purpose, usage=cumulative_usage)
+                    self.budget.finish_logical_request(purpose=effective_request.purpose)
                     log_event(
                         LOGGER,
                         40,
@@ -261,7 +308,7 @@ class LLMProvider(ABC):
                         "LLM request failed.",
                         provider=self.provider_name,
                         model=model,
-                        purpose=request.purpose,
+                        purpose=effective_request.purpose,
                         attempts=attempt,
                         category=exc.category,
                         status_code=exc.status_code,
@@ -269,22 +316,27 @@ class LLMProvider(ABC):
                     )
                     raise
 
-                if (
-                    self.budget.total_tokens + cumulative_usage.total_tokens
-                    >= self.budget.max_total_tokens
-                ):
-                    self.budget.record(purpose=request.purpose, usage=cumulative_usage)
-                    raise LLMProviderError(
-                        "LLM token budget exhausted during retries.",
+                # Verify remaining request and token budget BEFORE sleeping for a retry.
+                try:
+                    self.budget.check_before_request(
                         provider=self.provider_name,
-                        category="budget_exceeded",
-                        retryable=False,
-                        details={
-                            "purpose": request.purpose,
-                            "total_tokens": self.budget.total_tokens,
-                            "max_total_tokens": self.budget.max_total_tokens,
-                        },
-                    ) from exc
+                        purpose=effective_request.purpose,
+                        estimated_input_tokens=est_input,
+                        reserved_output_tokens=effective_max_output,
+                    )
+                except LLMProviderError as budget_exc:
+                    self.budget.finish_logical_request(purpose=effective_request.purpose)
+                    log_event(
+                        LOGGER,
+                        40,
+                        "llm.request.budget_exhausted_on_retry",
+                        "Aborting LLM retry because transport/token budget is exhausted.",
+                        provider=self.provider_name,
+                        model=model,
+                        purpose=effective_request.purpose,
+                        attempts=attempt,
+                    )
+                    raise budget_exc from exc
 
                 delay = self._compute_retry_delay(attempt, exc)
                 log_event(
@@ -294,7 +346,7 @@ class LLMProvider(ABC):
                     "Retrying transient LLM request failure.",
                     provider=self.provider_name,
                     model=model,
-                    purpose=request.purpose,
+                    purpose=effective_request.purpose,
                     attempt=attempt,
                     max_attempts=max_attempts,
                     category=exc.category,

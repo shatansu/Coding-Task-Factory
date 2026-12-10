@@ -50,6 +50,9 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-ra --strict-markers"
 filterwarnings = ["error"]
+markers = [
+    "live_llm: opt-in live LLM integration tests requiring CTF_RUN_LIVE_LLM_TESTS=1 and real API keys",
+]
 
 [tool.ruff]
 src = ["src", "tests"]

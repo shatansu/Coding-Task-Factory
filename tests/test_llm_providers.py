@@ -86,7 +86,9 @@ def test_mock_provider_retries_invalid_json_then_succeeds() -> None:
     assert resp.attempts == 2
     assert resp.parsed_json == {"ok": True, "items": [1, 2]}
     assert sleeps == [0.5]
-    assert provider.budget.requests_made == 1
+    assert provider.budget.logical_requests_made == 1
+    assert provider.budget.transport_attempts_made == 2
+    assert provider.budget.retries_attempted == 1
     assert provider.budget.total_tokens > 0
 
 
@@ -138,19 +140,103 @@ def test_budget_tracker_enforces_max_requests_and_max_tokens() -> None:
     )
     provider.generate(_sample_request())
     provider.generate(_sample_request())
+    assert budget.logical_requests_made == 2
+    assert budget.transport_attempts_made == 2
     with pytest.raises(LLMProviderError) as req_exc:
         provider.generate(_sample_request())
     assert req_exc.value.category == "budget_exceeded"
 
-    tiny_budget = LLMBudgetTracker(max_requests=10, max_total_tokens=20)
+    tiny_budget = LLMBudgetTracker(max_requests=10, max_total_tokens=260)
     tiny_provider = MockLLMProvider(
-        responses_by_purpose={"unit_test": {"ok": True, "payload": "x" * 200}},
+        responses_by_purpose={"unit_test": {"ok": True, "payload": "x" * 240}},
+        default_max_output_tokens=200,
         budget=tiny_budget,
     )
     tiny_provider.generate(_sample_request())
+    assert tiny_budget.reserved_tokens_in_flight == 0
     with pytest.raises(LLMProviderError) as tok_exc:
         tiny_provider.generate(_sample_request())
     assert tok_exc.value.category == "budget_exceeded"
+
+
+def test_transport_attempt_budget_counts_retries_and_aborts_before_exhaustion() -> None:
+    sleeps: list[float] = []
+    budget = LLMBudgetTracker(max_requests=2, max_total_tokens=20_000)
+    transient = LLMProviderError(
+        "upstream 503",
+        provider="mock",
+        category="http_503",
+        status_code=503,
+        retryable=True,
+    )
+    provider = MockLLMProvider(
+        responses_by_purpose={"unit_test": [transient, transient, {"ok": True}]},
+        max_retries=3,
+        retry_backoff_seconds=0.5,
+        budget=budget,
+        sleep_fn=sleeps.append,
+    )
+    with pytest.raises(LLMProviderError) as err:
+        provider.generate(_sample_request())
+    assert err.value.category == "budget_exceeded"
+    assert budget.transport_attempts_made == 2
+    assert budget.failed_transport_attempts == 2
+    assert budget.retries_attempted == 1
+    assert budget.logical_requests_made == 1
+    assert budget.reserved_tokens_in_flight == 0
+
+
+def test_output_token_reservation_reconciliation_and_retry_exhaustion() -> None:
+    # 1. Provider omits usageMetadata -> conservative fallback estimate recorded, reservation released.
+    budget = LLMBudgetTracker(max_requests=5, max_total_tokens=200)
+
+    def no_usage_http(req, timeout=0):  # noqa: ANN001
+        del req, timeout
+        return _FakeHTTPResp(
+            payload={
+                "model": "gpt-4o-mini",
+                "choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}],
+            }
+        )
+
+    provider = OpenAIProvider(
+        api_key="sk-test-12345678",
+        transport="http",
+        default_max_output_tokens=120,
+        budget=budget,
+        urlopen_fn=no_usage_http,
+    )
+    resp = provider.generate(_sample_request())
+    assert resp.usage.estimated is True
+    assert budget.reserved_tokens_in_flight == 0
+    assert budget.estimated_total_tokens > 0
+    assert budget.measured_total_tokens == 0
+
+    # 2. Request with output reservation exceeding remaining budget is blocked BEFORE transport.
+    blocked_req = LLMRequest(
+        messages=(LLMMessage(role="user", content="Ping"),),
+        purpose="unit_test",
+        max_output_tokens=195,
+    )
+    with pytest.raises(LLMProviderError) as res_err:
+        provider.generate(blocked_req)
+    assert res_err.value.category == "budget_exceeded"
+
+    # 3. Retry exhaustion preserves underlying failure category and cleans in-flight reservation.
+    retry_budget = LLMBudgetTracker(max_requests=10, max_total_tokens=20_000)
+    down = LLMProviderError("bad gateway", provider="mock", category="http_502", status_code=502, retryable=True)
+    retry_provider = MockLLMProvider(
+        responses_by_purpose={"unit_test": [down, down, down]},
+        max_retries=2,
+        budget=retry_budget,
+    )
+    with pytest.raises(LLMProviderError) as ex_err:
+        retry_provider.generate(_sample_request())
+    assert ex_err.value.category == "http_502"
+    assert retry_budget.transport_attempts_made == 3
+    assert retry_budget.failed_transport_attempts == 3
+    assert retry_budget.retries_attempted == 2
+    assert retry_budget.reserved_tokens_in_flight == 0
 
 
 def test_openai_http_transport_and_secret_redaction() -> None:

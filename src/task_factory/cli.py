@@ -278,16 +278,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum weighted score (0-100) required to pass mandatory selection gates.",
     )
     discover_parser.add_argument(
+        "--min-novelty-confidence",
+        type=float,
+        default=None,
+        help="Minimum confidence (0-100) required for semantic novelty approval.",
+    )
+    discover_parser.add_argument(
         "--max-requests",
         type=int,
         default=None,
-        help="Maximum bounded LLM API requests for the discovery run.",
+        help="Maximum bounded LLM transport attempts for the discovery run.",
     )
     discover_parser.add_argument(
         "--max-tokens",
         type=int,
         default=None,
         help="Maximum cumulative LLM token budget for the discovery run.",
+    )
+    discover_parser.add_argument(
+        "--max-output-tokens",
+        type=int,
+        default=None,
+        help="Maximum output tokens reserved/configured per LLM request.",
     )
     discover_parser.add_argument(
         "--context-budget",
@@ -372,6 +384,8 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
         llm_ov["max_requests"] = args.max_requests
     if getattr(args, "max_tokens", None) is not None:
         llm_ov["max_total_tokens"] = args.max_tokens
+    if getattr(args, "max_output_tokens", None) is not None:
+        llm_ov["max_output_tokens"] = args.max_output_tokens
 
     discovery_ov: dict[str, Any] = {}
     if getattr(args, "profile_path", None) is not None:
@@ -382,6 +396,8 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
         discovery_ov["selected_count"] = args.selected_count
     if getattr(args, "min_score", None) is not None:
         discovery_ov["min_quality_score"] = args.min_score
+    if getattr(args, "min_novelty_confidence", None) is not None:
+        discovery_ov["min_novelty_confidence"] = args.min_novelty_confidence
     if getattr(args, "context_budget", None) is not None:
         discovery_ov["context_char_budget"] = args.context_budget
     if getattr(args, "max_regeneration_rounds", None) is not None:
@@ -750,10 +766,14 @@ def _emit_discovery_report(
     )
     print(f"Regenerations:  {meta.regeneration_rounds_used}", file=out)
     print(
-        f"LLM Budget:     {meta.llm_budget.get('requests_made', 0)}/"
-        f"{meta.llm_budget.get('max_requests', 0)} requests, "
+        f"LLM Budget:     {meta.llm_budget.get('transport_attempts_made', 0)}/"
+        f"{meta.llm_budget.get('max_requests', 0)} transport attempts "
+        f"(logical={meta.llm_budget.get('logical_requests_made', 0)}, "
+        f"retries={meta.llm_budget.get('retries_attempted', 0)}), "
         f"{meta.llm_budget.get('total_tokens', 0)}/"
-        f"{meta.llm_budget.get('max_total_tokens', 0)} tokens",
+        f"{meta.llm_budget.get('max_total_tokens', 0)} tokens "
+        f"(measured={meta.llm_budget.get('measured_tokens', {}).get('total_tokens', 0)}, "
+        f"estimated={meta.llm_budget.get('estimated_tokens', {}).get('total_tokens', 0)})",
         file=out,
     )
     for idx, cand in enumerate(report.selected_candidates, start=1):

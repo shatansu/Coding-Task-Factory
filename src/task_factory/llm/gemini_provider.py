@@ -56,6 +56,7 @@ class GeminiProvider(LLMProvider):
         max_retries: int = 2,
         retry_backoff_seconds: float = 1.5,
         default_temperature: float = 0.2,
+        default_max_output_tokens: int = 2048,
         transport: Literal["auto", "sdk", "http"] = "auto",
         budget: LLMBudgetTracker | None = None,
         sleep_fn: Callable[[float], None] | None = None,
@@ -74,6 +75,7 @@ class GeminiProvider(LLMProvider):
             max_retries=max_retries,
             retry_backoff_seconds=retry_backoff_seconds,
             default_temperature=default_temperature,
+            default_max_output_tokens=default_max_output_tokens,
             budget=budget,
             sleep_fn=sleep_fn,
         )
@@ -129,7 +131,24 @@ class GeminiProvider(LLMProvider):
             ) from exc
 
         client_kwargs: dict[str, Any] = {"api_key": self._api_key}
+        http_opts: dict[str, Any] = {}
         if self.api_base_url:
+            http_opts["base_url"] = self.api_base_url
+        http_retry_cls = getattr(types, "HttpRetryOptions", None)
+        if http_retry_cls is not None:
+            try:
+                # Disable implicit SDK retries so every attempt passes through LLMBudgetTracker.
+                http_opts["retry_options"] = http_retry_cls(attempts=1)
+            except Exception:
+                pass
+        http_options_cls = getattr(types, "HttpOptions", None)
+        if http_opts and http_options_cls is not None:
+            try:
+                client_kwargs["http_options"] = http_options_cls(**http_opts)
+            except Exception:
+                if self.api_base_url:
+                    client_kwargs["http_options"] = {"base_url": self.api_base_url}
+        elif self.api_base_url:
             client_kwargs["http_options"] = {"base_url": self.api_base_url}
         client = genai.Client(**client_kwargs)
 

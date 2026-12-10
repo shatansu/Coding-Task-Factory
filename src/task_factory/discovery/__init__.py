@@ -5,14 +5,19 @@ from task_factory.discovery.capability_analyzer import (
     extract_deterministic_capabilities,
 )
 from task_factory.discovery.candidate_generator import (
+    compute_candidate_fingerprint,
     generate_candidate_batch,
     generate_initial_candidates,
     parse_generated_candidates,
+    validate_candidate_schema_and_area,
 )
 from task_factory.discovery.context_retriever import WorkspaceContextRetriever
 from task_factory.discovery.duplicate_detector import detect_duplicates
 from task_factory.discovery.evidence_validator import validate_and_repair_candidate_evidence
-from task_factory.discovery.feasibility_checker import assess_candidate_feasibility
+from task_factory.discovery.feasibility_checker import (
+    apply_semantic_feasibility_and_testability_review,
+    assess_candidate_feasibility,
+)
 from task_factory.discovery.models import (
     DISCOVERY_SCHEMA_VERSION,
     CapabilityInventory,
@@ -60,10 +65,12 @@ __all__ = [
     "TestabilityAssessment",
     "UpstreamVerificationSummary",
     "WorkspaceContextRetriever",
+    "apply_semantic_feasibility_and_testability_review",
     "assess_candidate_feasibility",
     "assess_candidate_testability",
     "assess_candidates_novelty",
     "build_upstream_summary",
+    "compute_candidate_fingerprint",
     "detect_duplicates",
     "enrich_capabilities_with_llm",
     "extract_deterministic_capabilities",
@@ -76,5 +83,6 @@ __all__ = [
     "score_and_gate_candidates",
     "select_diverse_features",
     "validate_and_repair_candidate_evidence",
+    "validate_candidate_schema_and_area",
     "write_discovery_artifacts",
 ]

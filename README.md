@@ -179,14 +179,17 @@ Configuration precedence (highest to lowest):
 | `CTF_LLM_PROVIDER` | `openai` | Active LLM provider (`openai` or `gemini`; optional SDKs via `.[llm]` or stdlib HTTPS) |
 | `CTF_LLM_MODEL` | provider default | Override model ID (`gpt-4o-mini` for OpenAI, `gemini-2.5-flash` for Gemini) |
 | `CTF_LLM_API_BASE_URL` | `""` | Custom OpenAI-compatible or Gemini API base URL |
-| `CTF_LLM_MAX_REQUESTS` | `24` | Hard request ceiling per discovery run |
-| `CTF_LLM_MAX_TOKENS` | `250000` | Hard cumulative token ceiling per discovery run |
+| `CTF_LLM_MAX_REQUESTS` | `24` | Hard transport-attempt ceiling per discovery run (retries count toward limit) |
+| `CTF_LLM_MAX_TOKENS` | `250000` | Hard cumulative token reservation + accounting ceiling |
+| `CTF_LLM_MAX_OUTPUT_TOKENS` | `2048` | Max output tokens configured on provider requests and reserved pre-call |
 | `CTF_DISCOVERY_PROFILE_PATH` | `artifacts/analysis/repository_profile.json` | Phase 2 Repository Intelligence Profile consumed by discovery |
 | `CTF_DISCOVERY_CANDIDATE_POOL_SIZE` | `20` | Initial candidate target count across capability areas |
 | `CTF_DISCOVERY_SELECTED_COUNT` | `5` | Target count of diverse top feature specifications |
 | `CTF_DISCOVERY_MIN_QUALITY_SCORE` | `65.0` | Minimum weighted score (0–100) required by mandatory selection gates |
+| `CTF_DISCOVERY_MIN_NOVELTY_CONFIDENCE` | `65.0` | Minimum semantic novelty confidence (0–100) required to approve novelty |
 | `CTF_DISCOVERY_CONTEXT_CHAR_BUDGET` | `12000` | Maximum retrieved repository characters injected per prompt |
 | `CTF_DISCOVERY_UPSTREAM_SNAPSHOT_PATH` | `""` | Optional local upstream snapshot/changelog to verify post-base novelty |
+| `CTF_RUN_LIVE_LLM_TESTS` | `0` | Explicit opt-in flag (`1`) required to run `@pytest.mark.live_llm` smoke tests |
 
 ---
 
@@ -264,4 +267,4 @@ From `coding-task-factory/`:
 python -m pytest -v
 ```
 
-> Note: `tests/test_llm_live_smoke.py` is skipped cleanly unless `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY` is present in the environment.
+> Note: `tests/test_llm_live_smoke.py` is marked `@pytest.mark.live_llm` and is **explicitly opt-in**: ordinary `pytest` runs skip it cleanly unless both `CTF_RUN_LIVE_LLM_TESTS=1` and real provider credentials (`OPENAI_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY`) are set.

@@ -76,6 +76,7 @@ def inspect_llm_configuration(
         "credential_source_env_var": matched_var if api_key else None,
         "max_requests": config.max_requests,
         "max_total_tokens": config.max_total_tokens,
+        "max_output_tokens": config.max_output_tokens,
     }
 
 
@@ -109,6 +110,7 @@ def create_llm_provider(
             model=config.model or "mock-deterministic-v1",
             max_retries=config.max_retries,
             retry_backoff_seconds=config.retry_backoff_seconds,
+            default_max_output_tokens=config.max_output_tokens,
             budget=shared_budget,
             sleep_fn=sleep_fn,
         )
@@ -138,6 +140,7 @@ def create_llm_provider(
             max_retries=config.max_retries,
             retry_backoff_seconds=config.retry_backoff_seconds,
             default_temperature=config.temperature,
+            default_max_output_tokens=config.max_output_tokens,
             transport=config.transport,
             budget=shared_budget,
             sleep_fn=sleep_fn,
@@ -152,6 +155,7 @@ def create_llm_provider(
             max_retries=config.max_retries,
             retry_backoff_seconds=config.retry_backoff_seconds,
             default_temperature=config.temperature,
+            default_max_output_tokens=config.max_output_tokens,
             transport=config.transport,
             budget=shared_budget,
             sleep_fn=sleep_fn,
