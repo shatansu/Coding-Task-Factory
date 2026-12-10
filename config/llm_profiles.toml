@@ -1,0 +1,27 @@
+# Coding Task Factory - Model Profile Registry
+# ---------------------------------------------------------------------------
+# Stores reusable, credential-free LLM configurations managed via:
+#   task-factory llm list | add | update | use | remove | status | test | models
+#
+# SECURITY: Never put raw API keys or tokens in this file.
+# Set `api_key_env` to the ENVIRONMENT VARIABLE NAME (or auth_mode = "none"
+# for local loopback servers such as Ollama / LM Studio).
+#
+# Active profile selection and optional fallback order are stored separately in
+# `config/llm_state.toml`.
+schema_version = "1.0"
+
+# Example profile (create profiles using `task-factory llm add ...`):
+# [profiles.openrouter-free]
+# provider_id = "openrouter"
+# protocol = "openai_compatible"
+# base_url = "https://openrouter.ai/api/v1"
+# model = "<run: task-factory llm models --provider openrouter --free-only>"
+# api_key_env = "OPENROUTER_API_KEY"
+# auth_mode = "bearer_env"
+# cost_policy = "free-only"
+# structured_output_mode = "auto"
+# temperature = 0.2
+# max_output_tokens = 2048
+# max_requests = 24
+# max_total_tokens = 250000

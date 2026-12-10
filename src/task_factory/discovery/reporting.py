@@ -103,7 +103,13 @@ def render_discovery_markdown(
         f"- **Discovery Status**: `{run_metadata.status}`",
         f"- **Base Commit**: `{run_metadata.base_commit}`",
         f"- **Source Profile Status**: `{run_metadata.profile_analysis_status}` (`{run_metadata.profile_path}`)",
-        f"- **LLM Provider / Model**: `{run_metadata.provider}` / `{run_metadata.model}`",
+        (
+            f"- **LLM Profile / Provider / Model**: "
+            f"`{run_metadata.profile_name or 'direct'}` / "
+            f"`{run_metadata.provider_id or run_metadata.provider}` "
+            f"(`{run_metadata.protocol or 'unknown'}`) / `{run_metadata.model}`"
+        ),
+        f"- **Cost Policy / Fallback Used**: `{run_metadata.cost_policy or 'unknown'}` / `{run_metadata.fallback_used}`",
         f"- **Candidates Generated**: {len(all_candidates)} (Qualified: {run_metadata.qualified_candidates_count}, Rejected: {len(rejected_candidates)}, Selected: {len(selected_candidates)})",
         f"- **Regeneration Rounds Used**: {run_metadata.regeneration_rounds_used}",
         f"- **Runtime Telemetry**: See `discovery_run.json` (duration: {run_metadata.duration_seconds:.2f}s)",
@@ -111,6 +117,7 @@ def render_discovery_markdown(
         "## Epistemic & Upstream Limitations",
         "- Testability verdicts reflect **predicted testability** based on static profile inspection and acceptance criteria, NOT executed test validation.",
         "- Candidate scores reflect heuristic weighted rankings used to compare proposals, NOT objective complexity measurements.",
+        "- Token budgets limit estimated/measured tokens consumed and do NOT represent a guaranteed monetary spending limit.",
     ]
 
     for limitation in run_metadata.limitations:

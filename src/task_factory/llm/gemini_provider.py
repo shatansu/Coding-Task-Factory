@@ -10,12 +10,27 @@ import urllib.error
 import urllib.request
 
 from task_factory.errors import LLMProviderError
-from task_factory.llm.base import LLMProvider, RawTransportResponse, sanitize_secret_text
+from task_factory.llm.base import (
+    LLMProvider,
+    RawTransportResponse,
+    TransportParamOverrides,
+    sanitize_secret_text,
+)
+from task_factory.llm.http_transport import (
+    detect_unsupported_parameter,
+    parse_retry_after as _parse_retry_after,
+    safe_urlopen,
+)
 from task_factory.llm.models import LLMBudgetTracker, LLMRequest, TokenUsage
-from task_factory.llm.openai_provider import _parse_retry_after
+from task_factory.llm.presets import validate_endpoint_url
+from task_factory.llm.profiles import StructuredOutputMode, validate_custom_headers
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+
+
+def _default_urlopen(request: urllib.request.Request, *, timeout: int | float) -> Any:
+    return safe_urlopen(request, timeout=timeout)
 
 
 def _build_gemini_endpoint(base_url: str | None, model: str) -> str:
@@ -61,14 +76,28 @@ class GeminiProvider(LLMProvider):
         budget: LLMBudgetTracker | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         urlopen_fn: Callable[..., Any] | None = None,
+        provider_id: str = "gemini",
+        protocol: str = "gemini",
+        profile_name: str | None = None,
+        cost_policy: str | None = None,
+        custom_headers: dict[str, str] | None = None,
+        structured_output_mode: StructuredOutputMode = "auto",
+        allow_local_http: bool = True,
     ) -> None:
+        resolved_pid = provider_id.strip().lower() or "gemini"
         if not api_key or not api_key.strip():
             raise LLMProviderError(
                 "Gemini provider requires a non-empty API key.",
-                provider=self.provider_name,
+                provider=resolved_pid,
                 category="authentication_error",
                 retryable=False,
             )
+        validated_url = validate_endpoint_url(
+            api_base_url,
+            allow_local_http=allow_local_http,
+            context=f"{resolved_pid} api_base_url",
+        )
+        validated_headers = validate_custom_headers(custom_headers)
         super().__init__(
             default_model=(model or DEFAULT_GEMINI_MODEL).strip(),
             timeout_seconds=timeout_seconds,
@@ -78,21 +107,29 @@ class GeminiProvider(LLMProvider):
             default_max_output_tokens=default_max_output_tokens,
             budget=budget,
             sleep_fn=sleep_fn,
+            provider_id=resolved_pid,
+            protocol=protocol,
+            profile_name=profile_name,
+            cost_policy=cost_policy,
+            structured_output_mode=structured_output_mode,
         )
         self._api_key = api_key.strip()
-        self.api_base_url = api_base_url.strip() if api_base_url else None
+        self.custom_headers = validated_headers
+        self.api_base_url = validated_url
         self.transport = transport
-        self._urlopen_fn = urlopen_fn or urllib.request.urlopen
+        self._urlopen_fn = urlopen_fn or _default_urlopen
 
     def __repr__(self) -> str:
         return (
-            f"GeminiProvider(model={self.default_model!r}, "
+            f"GeminiProvider(provider_id={self.provider_id!r}, model={self.default_model!r}, "
             f"api_base_url={self.api_base_url!r}, transport={self.transport!r})"
         )
 
     def _resolve_transport(self) -> Literal["sdk", "http"]:
         if self.transport in ("sdk", "http"):
             return self.transport
+        if self.custom_headers:
+            return "http"
         try:
             from google import genai  # type: ignore[import-not-found]  # noqa: F401
         except ImportError:
@@ -105,11 +142,23 @@ class GeminiProvider(LLMProvider):
         *,
         model: str,
         temperature: float,
+        param_overrides: TransportParamOverrides | None = None,
     ) -> RawTransportResponse:
+        overrides = param_overrides or TransportParamOverrides()
         selected = self._resolve_transport()
         if selected == "sdk":
-            return self._invoke_sdk(request, model=model, temperature=temperature)
-        return self._invoke_http(request, model=model, temperature=temperature)
+            return self._invoke_sdk(
+                request,
+                model=model,
+                temperature=temperature,
+                param_overrides=overrides,
+            )
+        return self._invoke_http(
+            request,
+            model=model,
+            temperature=temperature,
+            param_overrides=overrides,
+        )
 
     def _invoke_sdk(
         self,
@@ -117,7 +166,9 @@ class GeminiProvider(LLMProvider):
         *,
         model: str,
         temperature: float,
+        param_overrides: TransportParamOverrides | None = None,
     ) -> RawTransportResponse:
+        overrides = param_overrides or TransportParamOverrides()
         try:
             from google import genai  # type: ignore[import-not-found]
             from google.genai import types  # type: ignore[import-not-found]
@@ -153,12 +204,14 @@ class GeminiProvider(LLMProvider):
         client = genai.Client(**client_kwargs)
 
         system_instruction, contents = _split_gemini_messages(request)
-        config_kwargs: dict[str, Any] = {"temperature": temperature}
+        config_kwargs: dict[str, Any] = {}
+        if not overrides.omit_temperature:
+            config_kwargs["temperature"] = temperature
         if system_instruction:
             config_kwargs["system_instruction"] = system_instruction
-        if request.max_output_tokens is not None:
+        if request.max_output_tokens is not None and overrides.token_limit_mode != "omit":
             config_kwargs["max_output_tokens"] = request.max_output_tokens
-        if request.response_format == "json":
+        if request.response_format == "json" and overrides.send_response_format:
             config_kwargs["response_mime_type"] = "application/json"
 
         config = types.GenerateContentConfig(**config_kwargs)
@@ -182,10 +235,23 @@ class GeminiProvider(LLMProvider):
             if status_code == 429:
                 raise LLMProviderError(
                     f"Gemini rate limit exceeded: {safe_msg}",
-                    provider=self.provider_name,
+                    provider=self.provider_id,
                     category="rate_limit",
                     status_code=429,
                     retryable=True,
+                ) from exc
+            unsupported = detect_unsupported_parameter(
+                status_code=status_code if isinstance(status_code, int) else None,
+                message=safe_msg,
+            )
+            if unsupported is not None:
+                raise LLMProviderError(
+                    f"Gemini SDK unsupported parameter '{unsupported}': {safe_msg}",
+                    provider=self.provider_id,
+                    category="unsupported_parameter",
+                    status_code=status_code if isinstance(status_code, int) else 400,
+                    retryable=True,
+                    details={"unsupported_parameter": unsupported},
                 ) from exc
             retryable = bool(isinstance(status_code, int) and status_code >= 500)
             raise LLMProviderError(
@@ -221,33 +287,42 @@ class GeminiProvider(LLMProvider):
         *,
         model: str,
         temperature: float,
+        param_overrides: TransportParamOverrides | None = None,
     ) -> RawTransportResponse:
+        overrides = param_overrides or TransportParamOverrides()
         url = _build_gemini_endpoint(self.api_base_url, model)
         system_instruction, contents = _split_gemini_messages(request)
-        gen_config: dict[str, Any] = {"temperature": temperature}
-        if request.max_output_tokens is not None:
+        gen_config: dict[str, Any] = {}
+        if not overrides.omit_temperature:
+            gen_config["temperature"] = temperature
+        if request.max_output_tokens is not None and overrides.token_limit_mode != "omit":
             gen_config["maxOutputTokens"] = request.max_output_tokens
-        if request.response_format == "json":
+        if request.response_format == "json" and overrides.send_response_format:
             gen_config["responseMimeType"] = "application/json"
 
         body: dict[str, Any] = {
             "contents": contents,
-            "generationConfig": gen_config,
         }
+        if gen_config:
+            body["generationConfig"] = gen_config
         if system_instruction:
             body["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
+        headers: dict[str, str] = dict(self.custom_headers)
+        headers.update(
+            {
+                "x-goog-api-key": self._api_key,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "coding-task-factory/0.1",
+            }
+        )
         # Send API key in header rather than URL query params so credentials never leak in URL logs.
         http_req = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
             method="POST",
-            headers={
-                "x-goog-api-key": self._api_key,
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "User-Agent": "coding-task-factory/0.1",
-            },
+            headers=headers,
         )
 
         try:
@@ -275,11 +350,21 @@ class GeminiProvider(LLMProvider):
             if exc.code == 429:
                 raise LLMProviderError(
                     f"Gemini HTTP 429 rate limit exceeded: {safe_msg}",
-                    provider=self.provider_name,
+                    provider=self.provider_id,
                     category="rate_limit",
                     status_code=429,
                     retryable=True,
                     details={"retry_after_seconds": retry_after} if retry_after else None,
+                ) from exc
+            unsupported = detect_unsupported_parameter(status_code=exc.code, message=safe_msg)
+            if unsupported is not None:
+                raise LLMProviderError(
+                    f"Gemini HTTP {exc.code} unsupported parameter '{unsupported}': {safe_msg}",
+                    provider=self.provider_id,
+                    category="unsupported_parameter",
+                    status_code=exc.code,
+                    retryable=True,
+                    details={"unsupported_parameter": unsupported},
                 ) from exc
             retryable = exc.code >= 500 or exc.code == 408
             raise LLMProviderError(

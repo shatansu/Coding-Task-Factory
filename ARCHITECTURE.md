@@ -29,8 +29,8 @@ flowchart LR
         PROF["profile_builder.py\nJSON Profile & Summary MD"]
     end
 
-    subgraph P3["Phase 3: AI Feature Discovery Engine (Implemented)"]
-        LLM["llm/\nOpenAI & Gemini Providers + Budgets"]
+    subgraph P3["Phase 3 & 3.1: Universal LLM & AI Feature Discovery (Implemented)"]
+        LLM["llm/\nProtocols, Profiles, Catalog, Preflight & Shared-Budget Fallback"]
         RET["discovery/context_retriever.py\nBounded BM25 & Symbol Graph"]
         CAP["discovery/capability_analyzer.py\nDeterministic + AI Seams"]
         CAND["discovery/candidate_generator.py\nBatched Gen + Regeneration"]
@@ -78,12 +78,12 @@ flowchart LR
 | Read-Only Repository Baseline Verifier | **Implemented (Phase 1)** | `src/task_factory/repo_verifier.py` |
 | Toolchain & Harbor 0.25.x Verifier | **Implemented (Phase 1)** | `src/task_factory/env_checks.py` |
 | Isolated Temporary Workspace Manager | **Implemented (Phase 1)** | `src/task_factory/workspace.py` |
-| Verification & Discovery CLI Entry Point | **Implemented (Phases 1–3)** | `src/task_factory/cli.py`, `src/task_factory/__main__.py` |
+| Verification, Profile & Discovery CLI | **Implemented (Phases 1–3.1)** | `src/task_factory/cli.py`, `src/task_factory/llm_cli.py`, `src/task_factory/__main__.py` |
 | Repository Scanner & Metadata Analyzer | **Implemented (Phase 2)** | `analyzer/scanner.py`, `analyzer/metadata_analyzer.py` |
 | Python AST & Dependency Graph Analyzers | **Implemented (Phase 2)** | `analyzer/ast_analyzer.py`, `analyzer/dependency_analyzer.py` |
 | Pytest Test, Doc & Public API Analyzers | **Implemented (Phase 2)** | `analyzer/test_analyzer.py`, `analyzer/documentation_analyzer.py`, `analyzer/api_analyzer.py` |
 | Deterministic Profile Builder & Orchestrator | **Implemented (Phase 2)** | `analyzer/models.py`, `analyzer/profile_builder.py`, `analyzer/orchestrator.py` |
-| Provider-Independent LLM Layer | **Implemented (Phase 3)** | `llm/base.py`, `llm/models.py`, `llm/openai_provider.py`, `llm/gemini_provider.py`, `llm/mock_provider.py`, `llm/factory.py` |
+| Universal LLM Configuration, Presets, Profiles & Fallback | **Implemented (Phase 3.1)** | `llm/presets.py`, `llm/profiles.py`, `llm/http_transport.py`, `llm/model_catalog.py`, `llm/policy.py`, `llm/preflight.py`, `llm/fallback.py`, `llm/base.py`, `llm/models.py`, `llm/openai_provider.py`, `llm/gemini_provider.py`, `llm/mock_provider.py`, `llm/factory.py` |
 | Feature Discovery Engine & Multi-Gate Pipeline | **Implemented (Phase 3)** | `discovery/*.py` (loader, BM25 retriever, capability analyzer, generator, validators, scorer, diversity selector, reporting, orchestrator) |
 | Task/Test/Solution Generation & Harbor Packaging | Planned (Phases 4+) | — |
 | Harbor v0.25.x Builder, NOP/Oracle Validator, Repair, Export | Planned (Phases 4–5) | — |
@@ -138,12 +138,29 @@ Investigation of `pallets/click` (`8.5.1`, commit `cf19179e8e2fd54c601378cec9e0d
 
 ---
 
-## 4. Phase 3 AI Feature Discovery & LLM Architecture
+## 4. Phase 3 & 3.1 Universal LLM Architecture & Feature Discovery
 
-### 4.1 Provider-Independent LLM Layer (`src/task_factory/llm/`)
+### 4.1 Universal LLM Layer, Protocol Separation & TOML Registry (`src/task_factory/llm/`)
+- **Protocol vs. Provider Identity**:
+  - `presets.py` separates logical provider IDs (`openrouter`, `huggingface`, `groq`, `together`, `cerebras`, `openai`, `ollama`, `lmstudio`, `gemini`, `custom`) from underlying API protocols (`openai_compatible`, `gemini`, `mock`). New OpenAI-compatible services work immediately via TOML profiles or CLI flags with zero adapter code changes; arbitrary incompatible protocols require implementing a new `LLMProvider` subclass.
+  - `validate_endpoint_url()` enforces `https://` for all remote endpoints, restricts `http://` to verified local loopback hosts (`localhost`, `127.0.0.1`, `[::1]`), and rejects embedded `user:pass@host` URL credentials.
+  - `http_transport.py` blocks HTTP 30x redirects via `NoAuthRedirectHandler` so `Authorization` / `x-goog-api-key` headers are never forwarded across redirects.
+- **TOML Registry & Separate Active State (`profiles.py`)**:
+  - Model profiles persist atomically in `config/llm_profiles.toml` (`[profiles.<name>]`) storing non-secret settings only (`api_key_env` is validated as an environment variable identifier and secret-looking tokens or `Authorization` custom headers are rejected).
+  - Active profile selection and optional fallback ordering (`fallback_enabled = False` default) persist separately in `config/llm_state.toml`.
+  - Precedence: CLI flags > `CTF_*` environment > `.env` > TOML `--config` > selected/active TOML profile > built-in defaults.
+- **Model Catalog, Parameter Adaptation & Preflight (`model_catalog.py`, `base.py`, `preflight.py`)**:
+  - `list_provider_models()` queries compatible `/models` endpoints (strictly filtering `--free-only` only when reliable zero-price metadata exists and reporting `"unknown"` wherever pricing, context length, or structured-output metadata is unavailable).
+  - When a provider rejects optional parameters with HTTP 400 (`unsupported_parameter` for `response_format`, `temperature`, `max_tokens`), `LLMProvider.generate()` consumes a budgeted transport retry to omit unsupported parameters or fall back to explicitly prompted JSON (`prompt_json`) while **always** enforcing `extract_json_payload()` strict schema validation.
+  - `run_llm_preflight()` probes connectivity, auth, `/models`, text completion, and strict JSON schema parsing while emitting explicit caveats that passing preflight does not verify coding benchmark capability.
+- **Cost Policies, Credential Isolation & Shared-Budget Fallback (`policy.py`, `fallback.py`)**:
+  - `resolve_candidate_env_vars()` isolates credentials per provider so one provider's API key is never routed to another, and permits keyless `auth_mode = "none"` for local loopback endpoints.
+  - `enforce_cost_policy()` blocks paid or unknown-price remote models under `free-only` unless `allow_paid_consent = True`, refuses remote hosts under `local`, and documents that open-source/HF model availability != free hosted inference and token ceilings != monetary spending limits.
+  - `FallbackLLMProvider` shares a single `LLMBudgetTracker` across primary and ordered fallback profiles, failing over only on availability or rate-limit errors while blocking silent switches from `free-only`/`local` profiles to paid/unknown models.
 - `LLMProvider` enforces `LLMBudgetTracker` transport-attempt ceilings (`max_requests` counting initial attempts, retries, and unsuccessful network calls separately from `logical_requests_made`), pre-flight token reservations (`estimated_input_tokens + max_output_tokens <= max_total_tokens`) reconciled against measured provider counts or conservative fallback estimates, bounded exponential retries respecting `Retry-After`, non-retryable auth failures, strict JSON payload extraction (`extract_json_payload`), and secret redaction (`sanitize_secret_text` + redacted `__repr__`).
 - `OpenAIProvider` (`max_retries=0`) and `GeminiProvider` (disabling implicit SDK HTTP retries when supported) default to `transport="auto"`: preferring official SDKs (`openai`, `google-genai`) when installed via optional `.[llm]` extras while transparently falling back to stdlib `urllib.request` HTTPS transport (`x-goog-api-key` header for Gemini — never `?key=` URL query strings) so zero required runtime dependencies are preserved.
 - `MockLLMProvider` is restricted strictly to unit tests and requires `allow_mock=True`; `create_llm_provider()` never falls back to mocks when live API credentials are missing.
+- `DiscoveryRunMetadata` (`discovery_run.json`) and `discovery_report.md` record actual `profile_name`, `provider_id`, `protocol`, `cost_policy`, `fallback_used`, and `providers_invoked`.
 
 ### 4.2 Grounded Context Retrieval & Prompt-Injection Isolation
 - `profile_loader.py` validates `schema_version` (`2.x`), `base_commit`, refuses `"failed"` profiles unconditionally, and refuses `"partial"` profiles unless `--allow-partial-profile` / `allow_partial_profile=True` is explicitly set.

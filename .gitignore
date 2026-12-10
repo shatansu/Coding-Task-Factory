@@ -49,6 +49,7 @@ dmypy.json
 .env
 .env.local
 .env.*.local
+config/llm_state.toml
 
 # Generated task workspaces, logs, and artifacts
 .task-factory-workspaces/

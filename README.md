@@ -5,7 +5,7 @@ Automated pipeline for analyzing existing Python repositories, discovering reali
 > **Current Scope — Phases 1, 2 & 3 Implemented**
 > - **Phase 1 (Foundation & Verification)**: Typed configuration, read-only baseline repository verification, host/WSL/Docker/Harbor environment checks, isolated `--no-hardlinks` Git clone workspaces, structured logging/errors, and the verification CLI.
 > - **Phase 2 (Repository Intelligence Analyzer)**: Deterministic static analysis transforming a verified Python repository into `artifacts/analysis/repository_profile.json` and `artifacts/analysis/repository_summary.md`.
-> - **Phase 3 (AI-Powered Feature Discovery Engine)**: Provider-independent LLM layer (`openai`, `gemini`, test-only `mock`), BM25 + symbol-graph context retrieval, deterministic capability mapping, multi-gate grounding/novelty/feasibility/testability/duplicate validation, diversity-aware top-K selection, and atomic artifacts under `artifacts/discovery/`.
+> - **Phase 3 (AI-Powered Feature Discovery Engine + Phase 3.1 Universal LLM Management)**: Provider- and model-agnostic LLM architecture (`openai_compatible` for OpenAI, OpenRouter, Hugging Face, Groq, Together AI, Cerebras, Ollama, LM Studio, and custom HTTPS endpoints; native `gemini`; test-only `mock`), credential-free TOML profile registry (`config/llm_profiles.toml`) with separate active selection state (`config/llm_state.toml`), `/models` catalog discovery, preflight checks, explicit shared-budget fallback, BM25 + symbol-graph context retrieval, deterministic capability mapping, multi-gate grounding/novelty/feasibility/testability/duplicate validation, diversity-aware top-K selection, and atomic artifacts under `artifacts/discovery/`.
 > - **Phases 4+ (Planned)**: Reference solution generation, automated feature tests, Harbor v0.25.x packaging, NOP/Oracle execution validation, automated repair, mutation testing, and reporting dashboards are **not implemented yet**.
 
 ---
@@ -17,29 +17,39 @@ coding-task-factory/
 ├── pyproject.toml                  # PEP 621 project config, pytest, ruff, mypy settings
 ├── .env.example                    # Documented environment variable template
 ├── .gitignore
+├── config/
+│   └── llm_profiles.toml           # Credential-free TOML model profile registry (Phase 3.1)
 ├── README.md
 ├── ARCHITECTURE.md
 ├── src/
 │   └── task_factory/
 │       ├── __init__.py             # Public Phase 1, Phase 2 & Phase 3 exports
 │       ├── __main__.py             # `python -m task_factory` entry point
-│       ├── cli.py                  # `task-factory` CLI (`config`, `verify-repo`, `verify-env`, `doctor`, `analyze`, `discover`)
+│       ├── cli.py                  # `task-factory` CLI (`config`, `verify-repo`, `verify-env`, `doctor`, `analyze`, `discover`, `llm`)
+│       ├── llm_cli.py              # `task-factory llm` interactive & flag-driven subcommands
 │       ├── command_runner.py       # Local & Ubuntu WSL subprocess bridge + Windows->WSL path translation
-│       ├── config.py               # Typed frozen dataclasses, `.env`/TOML/env loaders, validation
+│       ├── config.py               # Typed frozen dataclasses, `.env`/TOML/env/profile loaders, validation
 │       ├── env_checks.py           # Probes for Python, Git, WSL, Docker daemon, Harbor 0.25.x, Linux tools
 │       ├── errors.py               # Structured exception hierarchy with exit codes & hints
 │       ├── logging.py              # Console & JSON structured logging with secret redaction
 │       ├── py.typed                # PEP 561 type-marker
 │       ├── repo_verifier.py        # Read-only Git baseline, commit, version, and pytest config verifier
 │       ├── workspace.py            # Isolated temporary `--no-hardlinks` Git clone workspace manager
-│       ├── llm/                    # Provider-independent LLM abstractions (`openai`, `gemini`, `mock`)
+│       ├── llm/                    # Universal LLM layer (protocols separated from provider identities)
 │       │   ├── __init__.py
-│       │   ├── base.py             # Budget enforcement, retry/backoff, JSON parsing, secret redaction
-│       │   ├── factory.py          # Safe env credential resolution (never falls back to mock)
-│       │   ├── gemini_provider.py  # Gemini SDK + stdlib HTTPS transport (`x-goog-api-key`)
+│       │   ├── base.py             # Budget enforcement, retry/parameter adaptation, JSON extraction, redaction
+│       │   ├── factory.py          # Provider-isolated credential lookup, policy checks, fallback assembly
+│       │   ├── fallback.py         # Explicit shared-budget failover wrapper (blocks silent paid switches)
+│       │   ├── gemini_provider.py  # Native Gemini SDK + stdlib HTTPS transport (`x-goog-api-key`)
+│       │   ├── http_transport.py   # Redirect-blocking opener and 400 parameter error detector
 │       │   ├── mock_provider.py    # Deterministic test-only scripted provider
+│       │   ├── model_catalog.py    # Optional `/models` catalog lookup and strict `--free-only` filtering
 │       │   ├── models.py           # `LLMRequest`, `LLMResponse`, `TokenUsage`, `LLMBudgetTracker`
-│       │   └── openai_provider.py  # OpenAI / OpenAI-compatible SDK + stdlib HTTPS transport
+│       │   ├── openai_provider.py  # Universal OpenAI-compatible SDK + stdlib HTTP/HTTPS adapter
+│       │   ├── policy.py           # Cost-policy enforcement (`free-only`, `local`, `paid-allowed`, `unknown`)
+│       │   ├── preflight.py        # Endpoint/auth/catalog/text/JSON preflight checks with caveats
+│       │   ├── presets.py          # Verified provider endpoint presets and HTTPS URL validator
+│       │   └── profiles.py         # TOML profile CRUD and separate selection state persistence
 │       ├── analyzer/               # Phase 2 static Repository Intelligence Analyzer
 │       │   ├── __init__.py
 │       │   ├── api_analyzer.py
@@ -80,6 +90,7 @@ coding-task-factory/
     ├── test_discovery_pipeline.py
     ├── test_env_checks.py
     ├── test_llm_live_smoke.py
+    ├── test_llm_profiles_and_management.py
     ├── test_llm_providers.py
     ├── test_logging_and_errors.py
     ├── test_repo_verifier.py
@@ -146,11 +157,12 @@ cp .env.example .env
 
 Configuration precedence (highest to lowest):
 
-1. Explicit CLI flags (`--repo-path`, `--backend`, `--wsl-distro`, `--harbor-bin`, `--log-level`, `--log-format`)
+1. Explicit CLI flags (`--repo-path`, `--llm-profile`, `--provider`, `--model`, `--base-url`, `--backend`, `--log-level`, etc.)
 2. Process environment variables (`CTF_*`)
 3. `.env` file (`./.env` or `--env-file PATH`)
 4. Optional TOML config file (`--config PATH`)
-5. Built-in typed defaults (`RepositoryConfig`, `RuntimeEnvironmentConfig`, `WorkspaceConfig`, `LoggingConfig`, `AnalyzerConfig`)
+5. Named or active model profile in `config/llm_profiles.toml` / `config/llm_state.toml` (skipped when `--provider` / `CTF_LLM_PROVIDER` is set directly without `--llm-profile`)
+6. Built-in typed defaults (`RepositoryConfig`, `RuntimeEnvironmentConfig`, `WorkspaceConfig`, `LoggingConfig`, `AnalyzerConfig`, `LLMConfig`, `DiscoveryConfig`)
 
 ### Key Environment Variables
 
@@ -176,11 +188,22 @@ Configuration precedence (highest to lowest):
 | `CTF_ANALYZER_MAX_EXCERPT_CHARS` | `400` | Maximum characters per excerpt or code snippet |
 | `CTF_ANALYZER_MAX_CODE_EXAMPLES_PER_FILE` | `8` | Maximum code examples extracted per document |
 | `CTF_ANALYZER_USE_ISOLATED_WORKSPACE` | `true` | Analyze inside an isolated `--no-hardlinks` clone at `CTF_EXPECTED_BASE_COMMIT` |
-| `CTF_LLM_PROVIDER` | `openai` | Active LLM provider (`openai` or `gemini`; optional SDKs via `.[llm]` or stdlib HTTPS) |
-| `CTF_LLM_MODEL` | provider default | Override model ID (`gpt-4o-mini` for OpenAI, `gemini-2.5-flash` for Gemini) |
-| `CTF_LLM_API_BASE_URL` | `""` | Custom OpenAI-compatible or Gemini API base URL |
+| `CTF_LLM_PROFILE` | `""` | Named profile in `config/llm_profiles.toml` (defaults to active profile in `config/llm_state.toml`) |
+| `CTF_LLM_PROFILES_PATH` | `config/llm_profiles.toml` | Path to credential-free TOML model profile registry |
+| `CTF_LLM_STATE_PATH` | `""` | Optional override for separate active profile/fallback selection file (`llm_state.toml`) |
+| `CTF_LLM_PROVIDER` | `openai` | Provider identity (`openrouter`, `huggingface`, `groq`, `together`, `cerebras`, `openai`, `ollama`, `lmstudio`, `gemini`, `custom`) |
+| `CTF_LLM_PROTOCOL` | auto | Protocol override (`openai_compatible` or `gemini`; auto-resolved from provider) |
+| `CTF_LLM_MODEL` | profile/default | Exact model identifier expected by the configured endpoint |
+| `CTF_LLM_BASE_URL` | preset/default | OpenAI-compatible or Gemini API base URL (`https://` required for remote; loopback `http://` permitted locally) |
+| `CTF_LLM_AUTH_MODE` | preset/default | `bearer_env`, `header_x_goog_api_key`, or `none` (local loopback servers without keys) |
+| `CTF_LLM_API_KEY_ENV_VAR` | preset/default | Environment variable NAME holding the credential (never the secret itself) |
+| `CTF_LLM_STRUCTURED_OUTPUT_MODE` | `auto` | `auto`, `native_json`, `prompt_json`, or `text` |
+| `CTF_LLM_COST_POLICY` | preset/default | `free-only`, `local`, `paid-allowed`, or `unknown` |
+| `CTF_LLM_ALLOW_PAID_CONSENT` | `false` | Explicit consent required to run paid or unknown-price models under `free-only` |
+| `CTF_LLM_FALLBACK_ENABLED` | `false` | Explicit fallback chain toggle (disabled by default; shares one execution budget) |
+| `CTF_LLM_FALLBACK_PROFILES` | `""` | Comma-separated ordered fallback profile names when `CTF_LLM_FALLBACK_ENABLED=true` |
 | `CTF_LLM_MAX_REQUESTS` | `24` | Hard transport-attempt ceiling per discovery run (retries count toward limit) |
-| `CTF_LLM_MAX_TOKENS` | `250000` | Hard cumulative token reservation + accounting ceiling |
+| `CTF_LLM_MAX_TOTAL_TOKENS` | `250000` | Hard cumulative token reservation + accounting ceiling (not a USD cap) |
 | `CTF_LLM_MAX_OUTPUT_TOKENS` | `2048` | Max output tokens configured on provider requests and reserved pre-call |
 | `CTF_DISCOVERY_PROFILE_PATH` | `artifacts/analysis/repository_profile.json` | Phase 2 Repository Intelligence Profile consumed by discovery |
 | `CTF_DISCOVERY_CANDIDATE_POOL_SIZE` | `20` | Initial candidate target count across capability areas |
@@ -239,13 +262,37 @@ This generates:
 
 > **Safety Guards**: Analysis refuses output directories inside the target repository (resolving symlinks) and disallows `use_isolated_workspace=false` when `allow_dirty=true` or the source checkout is not clean at `expected_base_commit`.
 
+### Universal LLM Profiles & Provider Management (`llm`)
+
+Coding Task Factory separates **provider identity** (`openrouter`, `huggingface`, `groq`, `together`, `cerebras`, `openai`, `ollama`, `lmstudio`, `gemini`, `custom`) from **API protocol**:
+
+- **`openai_compatible`**: single adapter serving OpenAI, OpenRouter, Hugging Face Inference Providers, Groq, Together AI, Cerebras, Ollama, LM Studio, and arbitrary compatible custom HTTPS endpoints without adding provider-specific Python code.
+- **`gemini`**: native Google Gemini `v1beta` REST / `google-genai` SDK adapter (`x-goog-api-key` header).
+- **`mock`**: deterministic scripted provider reserved strictly for offline unit tests.
+- **Arbitrary incompatible protocols** (e.g., proprietary non-OpenAI message schemas) require adding a dedicated Python adapter implementing `LLMProvider`.
+
+| Command | Purpose |
+| --- | --- |
+| `python -m task_factory llm list --presets` | List saved profiles in `config/llm_profiles.toml`, active selection in `config/llm_state.toml`, and built-in endpoint presets |
+| `python -m task_factory llm add` | Create a credential-free profile interactively or via flags (`--provider`, `--model`, `--cost-policy`, etc.) |
+| `python -m task_factory llm update PROFILE` | Update model, budgets, temperature, headers, or structured output mode on a saved profile |
+| `python -m task_factory llm use PROFILE` | Set active profile in `config/llm_state.toml` without modifying `config/llm_profiles.toml` |
+| `python -m task_factory llm fallback --enable --profiles ...` | Configure optional ordered fallback profiles sharing the same request/token budget |
+| `python -m task_factory llm status` | Inspect active resolved config, credentials presence (never secret values), and fallback settings |
+| `python -m task_factory llm models --provider openrouter --free-only` | Query compatible `/models` catalogs, preserving `"unknown"` where pricing or structured-output support is unreported |
+| `python -m task_factory llm test [PROFILE]` | Preflight endpoint reachability, auth, model listing, text completion, JSON schema validation, latency, and token accounting |
+| `python -m task_factory llm remove PROFILE` | Remove a profile cleanly from registry and state |
+
 ### Discover diverse feature opportunities (Phase 3)
 
-Export a real provider API key first (for OpenAI or Gemini — credentials are read strictly from environment / `.env` and never stored in config objects or logs):
+You can run discovery with the active profile, via `--llm-profile NAME`, or with explicit env/CLI flags:
 
 ```bash
-export OPENAI_API_KEY="..."   # or GEMINI_API_KEY="..." with --provider gemini
-python -m task_factory discover --repo-path "../pallets click repo/click"
+# Option 1: Using a saved model profile
+python -m task_factory discover --llm-profile openrouter-free --repo-path "../pallets click repo/click"
+
+# Option 2: Direct environment / CLI flags
+export GEMINI_API_KEY="..."
 python -m task_factory discover --provider gemini --model gemini-2.5-flash --json
 ```
 
@@ -254,8 +301,48 @@ This generates under `artifacts/discovery/`:
 - `candidate_features.json` — full evaluated candidate pool (including gate verdicts and weighted score breakdowns)
 - `rejected_features.json` — explicit gate failures (fabricated evidence, existing/uncertain novelty, bug fixes, prohibited categories, low testability, duplicates)
 - `selected_features.json` — up to `selected_count` (5) diverse, gate-passing feature specifications (or honest `insufficient_candidates` status; returns exit code `10` if `< selected_count` pass)
-- `discovery_report.md` — Markdown review report with explicit epistemic disclaimers (`predicted testability`, heuristic scoring, upstream verification limits)
-- `discovery_run.json` — isolated runtime telemetry (timestamps, duration, `run_id`, token/request counts, limitations)
+- `discovery_report.md` — Markdown review report with explicit epistemic disclaimers (`predicted testability`, heuristic scoring, token limits, and provider/profile/model provenance)
+- `discovery_run.json` — isolated runtime telemetry (timestamps, duration, `run_id`, profile/provider/model/fallback provenance, token/request counts, limitations)
+
+#### Connecting Live Providers Safely
+
+1. **Security & Cost Safeguards**:
+   - API keys are read strictly from environment variables / `.env` and **never** written to `config/llm_profiles.toml`, logs, or URL query strings.
+   - Each provider reads only its own candidate env vars (e.g., `OPENROUTER_API_KEY` is never sent to Hugging Face or OpenAI).
+   - Remote endpoints must use `https://`; `http://` is rejected for non-loopback hosts. HTTP redirects are blocked on API calls to prevent header leakage.
+   - Open-source model names and Hugging Face catalog listings do **not** guarantee free hosted inference; under `cost_policy = "free-only"`, paid or unknown-price models require `--allow-paid-consent`, and fallback never switches silently to paid profiles.
+   - Passing `llm test` validates connectivity, authentication, and basic JSON formatting only — it does **not** verify benchmark-generation capability. Token budgets limit token usage, not exact monetary charges.
+
+2. **Google Gemini (`gemini`)**:
+   ```bash
+   export GEMINI_API_KEY="your-key"
+   python -m task_factory llm add gemini-flash --provider gemini --model gemini-2.5-flash --cost-policy unknown --use
+   python -m task_factory llm test gemini-flash --allow-paid-consent
+   ```
+
+3. **OpenRouter (`openrouter`)**:
+   ```bash
+   export OPENROUTER_API_KEY="your-key"
+   python -m task_factory llm models --provider openrouter --free-only
+   python -m task_factory llm add or-free --provider openrouter --model "<selected-model-id>" --cost-policy free-only --use
+   python -m task_factory llm test or-free
+   ```
+
+4. **Hugging Face Inference Providers (`huggingface`)**:
+   ```bash
+   export HF_TOKEN="your-hf-token"
+   python -m task_factory llm models --provider huggingface
+   python -m task_factory llm add hf-model --provider huggingface --model "<selected-model-id>" --cost-policy unknown --use
+   python -m task_factory llm test hf-model --allow-paid-consent
+   ```
+
+5. **Local Ollama (`ollama`, no API key required)**:
+   ```bash
+   # Ensure Ollama is running locally on http://localhost:11434/v1
+   python -m task_factory llm models --provider ollama
+   python -m task_factory llm add ollama-local --provider ollama --model "<pulled-ollama-model>" --use
+   python -m task_factory llm test ollama-local
+   ```
 
 ---
 
@@ -267,4 +354,4 @@ From `coding-task-factory/`:
 python -m pytest -v
 ```
 
-> Note: `tests/test_llm_live_smoke.py` is marked `@pytest.mark.live_llm` and is **explicitly opt-in**: ordinary `pytest` runs skip it cleanly unless both `CTF_RUN_LIVE_LLM_TESTS=1` and real provider credentials (`OPENAI_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY`) are set.
+> Note: `tests/test_llm_live_smoke.py` is marked `@pytest.mark.live_llm` and is **explicitly opt-in**: ordinary `pytest` runs skip it cleanly unless `CTF_RUN_LIVE_LLM_TESTS=1` is set alongside either direct provider keys (`OPENAI_API_KEY` / `GEMINI_API_KEY`) or `CTF_LIVE_LLM_PROFILE=<profile_name>`.

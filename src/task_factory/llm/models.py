@@ -88,6 +88,8 @@ class LLMRequest:
     temperature: float | None = None
     max_output_tokens: int | None = None
     json_required_keys: tuple[str, ...] = ()
+    allow_param_adaptation: bool = True
+    structured_output_mode: Literal["auto", "native_json", "prompt_json", "text"] = "auto"
 
     def __post_init__(self) -> None:
         if not self.messages:
@@ -115,10 +117,25 @@ class LLMResponse:
     request_id: str | None = None
     raw_finish_reason: str | None = None
     transport: str = "unknown"
+    provider_id: str | None = None
+    protocol: str | None = None
+    profile_name: str | None = None
+    cost_policy: str | None = None
+    adapted_parameters: tuple[str, ...] = ()
+    fallback_used: bool = False
+    fallback_chain_tried: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.provider_id is None:
+            object.__setattr__(self, "provider_id", self.provider)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "provider": self.provider,
+            "provider_id": self.provider_id or self.provider,
+            "protocol": self.protocol,
+            "profile_name": self.profile_name,
+            "cost_policy": self.cost_policy,
             "model": self.model,
             "usage": self.usage.to_dict(),
             "latency_ms": round(self.latency_ms, 2),
@@ -126,6 +143,9 @@ class LLMResponse:
             "request_id": self.request_id,
             "raw_finish_reason": self.raw_finish_reason,
             "transport": self.transport,
+            "adapted_parameters": list(self.adapted_parameters),
+            "fallback_used": self.fallback_used,
+            "fallback_chain_tried": list(self.fallback_chain_tried),
         }
 
 
@@ -152,6 +172,9 @@ class LLMBudgetTracker:
     per_purpose_requests: dict[str, int] = field(default_factory=dict)
     per_purpose_transport_attempts: dict[str, int] = field(default_factory=dict)
     per_purpose_tokens: dict[str, int] = field(default_factory=dict)
+    per_provider_attempts: dict[str, int] = field(default_factory=dict)
+    per_profile_attempts: dict[str, int] = field(default_factory=dict)
+    per_target_attempts: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def requests_made(self) -> int:
@@ -238,6 +261,8 @@ class LLMBudgetTracker:
         estimated_input_tokens: int,
         reserved_output_tokens: int,
         is_retry: bool = False,
+        profile_name: str | None = None,
+        model: str | None = None,
     ) -> int:
         """Check limits, consume one transport-attempt slot, and reserve max worst-case tokens."""
         self.check_before_request(
@@ -253,6 +278,22 @@ class LLMBudgetTracker:
         self.per_purpose_transport_attempts[purpose] = (
             self.per_purpose_transport_attempts.get(purpose, 0) + 1
         )
+        self.per_provider_attempts[provider] = self.per_provider_attempts.get(provider, 0) + 1
+        if profile_name:
+            self.per_profile_attempts[profile_name] = (
+                self.per_profile_attempts.get(profile_name, 0) + 1
+            )
+        target_key = f"{provider}|{profile_name or ''}|{model or ''}"
+        existing_target = self.per_target_attempts.get(target_key)
+        if existing_target is None:
+            self.per_target_attempts[target_key] = {
+                "provider_id": provider,
+                "profile_name": profile_name,
+                "model": model,
+                "attempts": 1,
+            }
+        else:
+            existing_target["attempts"] = int(existing_target["attempts"]) + 1
         self.reserved_tokens_in_flight += reserved_amount
         return reserved_amount
 
@@ -361,4 +402,7 @@ class LLMBudgetTracker:
             "per_purpose_requests": dict(self.per_purpose_requests),
             "per_purpose_transport_attempts": dict(self.per_purpose_transport_attempts),
             "per_purpose_tokens": dict(self.per_purpose_tokens),
+            "per_provider_attempts": dict(self.per_provider_attempts),
+            "per_profile_attempts": dict(self.per_profile_attempts),
+            "targets_invoked": list(self.per_target_attempts.values()),
         }

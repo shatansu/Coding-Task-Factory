@@ -5,14 +5,16 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+import inspect
 import json
 import re
 import time
-from typing import Any
+from typing import Any, Literal
 
 from task_factory.errors import LLMProviderError
 from task_factory.llm.models import (
     LLMBudgetTracker,
+    LLMMessage,
     LLMRequest,
     LLMResponse,
     TokenUsage,
@@ -151,6 +153,15 @@ def extract_json_payload(
 
 
 @dataclass(frozen=True)
+class TransportParamOverrides:
+    """Per-attempt parameter adaptations applied when a provider rejects optional parameters."""
+
+    omit_temperature: bool = False
+    token_limit_mode: Literal["max_tokens", "max_completion_tokens", "omit"] = "max_tokens"
+    send_response_format: bool = True
+
+
+@dataclass(frozen=True)
 class RawTransportResponse:
     """Low-level response returned by a concrete provider transport implementation."""
 
@@ -160,6 +171,25 @@ class RawTransportResponse:
     request_id: str | None = None
     finish_reason: str | None = None
     transport: str = "unknown"
+    adapted_parameters: tuple[str, ...] = ()
+
+
+def _inject_prompt_json_instruction(request: LLMRequest) -> LLMRequest:
+    """Append explicit raw-JSON formatting guidance when native JSON mode is disabled."""
+    keys_hint = (
+        f" Include these top-level keys: {', '.join(request.json_required_keys)}."
+        if request.json_required_keys
+        else ""
+    )
+    instruction = (
+        "\n\nOUTPUT FORMAT REQUIREMENT: Return ONLY a single valid JSON object or array "
+        "with no markdown code fences or commentary." + keys_hint
+    )
+    msgs = list(request.messages)
+    last = msgs[-1]
+    if "OUTPUT FORMAT REQUIREMENT: Return ONLY a single valid JSON" not in last.content:
+        msgs[-1] = LLMMessage(role=last.role, content=last.content + instruction)
+    return replace(request, messages=tuple(msgs))
 
 
 class LLMProvider(ABC):
@@ -178,6 +208,11 @@ class LLMProvider(ABC):
         default_max_output_tokens: int = 2048,
         budget: LLMBudgetTracker | None = None,
         sleep_fn: Callable[[float], None] | None = None,
+        provider_id: str | None = None,
+        protocol: str | None = None,
+        profile_name: str | None = None,
+        cost_policy: str | None = None,
+        structured_output_mode: Literal["auto", "native_json", "prompt_json", "text"] = "auto",
     ) -> None:
         self.default_model = default_model
         self.timeout_seconds = timeout_seconds
@@ -187,12 +222,81 @@ class LLMProvider(ABC):
         self.default_max_output_tokens = max(1, int(default_max_output_tokens))
         self.budget = budget or LLMBudgetTracker(max_requests=24, max_total_tokens=250_000)
         self._sleep_fn = sleep_fn or time.sleep
+        resolved_pid = (provider_id or self.provider_name).strip().lower()
+        self.provider_id = resolved_pid
+        self.provider_name = resolved_pid
+        self.protocol = protocol or self._infer_default_protocol(resolved_pid)
+        self.profile_name = profile_name
+        self.cost_policy = cost_policy
+        self.structured_output_mode = structured_output_mode
+
+    @staticmethod
+    def _infer_default_protocol(provider_id: str) -> str:
+        if provider_id in ("gemini", "mock"):
+            return provider_id
+        return "openai_compatible"
 
     def _compute_retry_delay(self, attempt: int, error: LLMProviderError) -> float:
         retry_after = error.details.get("retry_after_seconds")
         if isinstance(retry_after, (int, float)) and retry_after > 0:
             return min(float(retry_after), 60.0)
         return self.retry_backoff_seconds * (2 ** max(0, attempt - 1))
+
+    def _call_transport(
+        self,
+        request: LLMRequest,
+        *,
+        model: str,
+        temperature: float,
+        param_overrides: TransportParamOverrides,
+    ) -> RawTransportResponse:
+        sig = inspect.signature(self._invoke_transport)
+        if "param_overrides" in sig.parameters:
+            return self._invoke_transport(  # type: ignore[call-arg]
+                request,
+                model=model,
+                temperature=temperature,
+                param_overrides=param_overrides,
+            )
+        return self._invoke_transport(request, model=model, temperature=temperature)
+
+    def _adapt_on_unsupported_param(
+        self,
+        *,
+        error: LLMProviderError,
+        request: LLMRequest,
+        effective_mode: str,
+        overrides: TransportParamOverrides,
+        adapted: list[str],
+    ) -> tuple[LLMRequest, TransportParamOverrides] | None:
+        if not request.allow_param_adaptation:
+            return None
+        param = str(error.details.get("unsupported_parameter", "") or "")
+        if param == "response_format":
+            if effective_mode == "native_json" or not overrides.send_response_format:
+                return None
+            new_overrides = replace(overrides, send_response_format=False)
+            adapted.append("response_format->prompt_json")
+            new_request = (
+                _inject_prompt_json_instruction(request)
+                if request.response_format == "json"
+                else request
+            )
+            return new_request, new_overrides
+        if param == "temperature" and not overrides.omit_temperature:
+            adapted.append("temperature->omitted")
+            return request, replace(overrides, omit_temperature=True)
+        if param == "max_tokens":
+            if overrides.token_limit_mode == "max_tokens":
+                adapted.append("max_tokens->max_completion_tokens")
+                return request, replace(overrides, token_limit_mode="max_completion_tokens")
+            if overrides.token_limit_mode == "max_completion_tokens":
+                adapted.append("max_tokens->omitted")
+                return request, replace(overrides, token_limit_mode="omit")
+        if param == "max_completion_tokens" and overrides.token_limit_mode != "omit":
+            adapted.append("max_completion_tokens->omitted")
+            return request, replace(overrides, token_limit_mode="omit")
+        return None
 
     def generate(self, request: LLMRequest) -> LLMResponse:
         """Execute a budgeted, retry-controlled request preserving strict transport limits."""
@@ -210,6 +314,20 @@ class LLMProvider(ABC):
             if request.max_output_tokens is not None
             else replace(request, max_output_tokens=effective_max_output)
         )
+        effective_mode = (
+            effective_request.structured_output_mode
+            if effective_request.structured_output_mode != "auto"
+            else self.structured_output_mode
+        )
+        adapted: list[str] = []
+        overrides = TransportParamOverrides()
+        if effective_mode == "prompt_json" and effective_request.response_format == "json":
+            overrides = replace(overrides, send_response_format=False)
+            effective_request = _inject_prompt_json_instruction(effective_request)
+            adapted.append("response_format->prompt_json")
+        elif effective_mode == "text":
+            overrides = replace(overrides, send_response_format=False)
+
         est_input = effective_request.estimated_input_tokens()
 
         max_attempts = max(1, self.max_retries + 1)
@@ -219,18 +337,21 @@ class LLMProvider(ABC):
 
         for attempt in range(1, max_attempts + 1):
             reserved_tokens = self.budget.reserve_attempt(
-                provider=self.provider_name,
+                provider=self.provider_id,
                 purpose=effective_request.purpose,
                 estimated_input_tokens=est_input,
                 reserved_output_tokens=effective_max_output,
                 is_retry=(attempt > 1),
+                profile_name=self.profile_name,
+                model=model,
             )
             reconciled = False
             try:
-                raw = self._invoke_transport(
+                raw = self._call_transport(
                     effective_request,
                     model=model,
                     temperature=temperature,
+                    param_overrides=overrides,
                 )
                 est_output = estimate_token_count(raw.content) or effective_max_output
                 attempt_usage = self.budget.reconcile_attempt(
@@ -255,18 +376,21 @@ class LLMProvider(ABC):
                     parsed_json = extract_json_payload(
                         raw.content,
                         required_keys=effective_request.json_required_keys,
-                        provider=self.provider_name,
+                        provider=self.provider_id,
                         purpose=effective_request.purpose,
                     )
 
                 self.budget.finish_logical_request(purpose=effective_request.purpose)
                 latency_ms = (time.monotonic() - started) * 1000.0
+                unique_adapted = tuple(dict.fromkeys([*adapted, *raw.adapted_parameters]))
                 log_event(
                     LOGGER,
                     20,
                     "llm.request.succeeded",
                     "LLM request completed.",
-                    provider=self.provider_name,
+                    provider=self.provider_id,
+                    protocol=self.protocol,
+                    profile=self.profile_name,
                     model=raw.model,
                     purpose=effective_request.purpose,
                     attempts=attempt,
@@ -274,11 +398,16 @@ class LLMProvider(ABC):
                     total_tokens=cumulative_usage.total_tokens,
                     estimated_usage=cumulative_usage.estimated,
                     transport=raw.transport,
+                    adapted_parameters=list(unique_adapted),
                 )
                 return LLMResponse(
                     content=raw.content,
                     parsed_json=parsed_json,
-                    provider=self.provider_name,
+                    provider=self.provider_id,
+                    provider_id=self.provider_id,
+                    protocol=self.protocol,
+                    profile_name=self.profile_name,
+                    cost_policy=self.cost_policy,
                     model=raw.model,
                     usage=cumulative_usage,
                     latency_ms=latency_ms,
@@ -286,6 +415,7 @@ class LLMProvider(ABC):
                     request_id=raw.request_id,
                     raw_finish_reason=raw.finish_reason,
                     transport=raw.transport,
+                    adapted_parameters=unique_adapted,
                 )
             except LLMProviderError as exc:
                 if not reconciled:
@@ -298,28 +428,55 @@ class LLMProvider(ABC):
                         failed=True,
                     )
 
-                last_error = exc
-                if not exc.retryable or attempt >= max_attempts:
+                retry_exc = exc
+                if exc.category == "unsupported_parameter":
+                    adaptation = self._adapt_on_unsupported_param(
+                        error=exc,
+                        request=effective_request,
+                        effective_mode=effective_mode,
+                        overrides=overrides,
+                        adapted=adapted,
+                    )
+                    if adaptation is not None:
+                        effective_request, overrides = adaptation
+                        est_input = effective_request.estimated_input_tokens()
+                    else:
+                        retry_exc = LLMProviderError(
+                            exc.message,
+                            provider=exc.provider,
+                            category=exc.category,
+                            status_code=exc.status_code,
+                            retryable=False,
+                            details=exc.details,
+                            hint=exc.hint,
+                        )
+
+                last_error = retry_exc
+                if not retry_exc.retryable or attempt >= max_attempts:
                     self.budget.finish_logical_request(purpose=effective_request.purpose)
                     log_event(
                         LOGGER,
                         40,
                         "llm.request.failed",
                         "LLM request failed.",
-                        provider=self.provider_name,
+                        provider=self.provider_id,
+                        protocol=self.protocol,
+                        profile=self.profile_name,
                         model=model,
                         purpose=effective_request.purpose,
                         attempts=attempt,
-                        category=exc.category,
-                        status_code=exc.status_code,
-                        retryable=exc.retryable,
+                        category=retry_exc.category,
+                        status_code=retry_exc.status_code,
+                        retryable=retry_exc.retryable,
                     )
+                    if retry_exc is not exc:
+                        raise retry_exc from exc
                     raise
 
                 # Verify remaining request and token budget BEFORE sleeping for a retry.
                 try:
                     self.budget.check_before_request(
-                        provider=self.provider_name,
+                        provider=self.provider_id,
                         purpose=effective_request.purpose,
                         estimated_input_tokens=est_input,
                         reserved_output_tokens=effective_max_output,
@@ -331,25 +488,33 @@ class LLMProvider(ABC):
                         40,
                         "llm.request.budget_exhausted_on_retry",
                         "Aborting LLM retry because transport/token budget is exhausted.",
-                        provider=self.provider_name,
+                        provider=self.provider_id,
+                        protocol=self.protocol,
+                        profile=self.profile_name,
                         model=model,
                         purpose=effective_request.purpose,
                         attempts=attempt,
                     )
-                    raise budget_exc from exc
+                    raise budget_exc from retry_exc
 
-                delay = self._compute_retry_delay(attempt, exc)
+                delay = (
+                    0.0
+                    if retry_exc.category == "unsupported_parameter"
+                    else self._compute_retry_delay(attempt, retry_exc)
+                )
                 log_event(
                     LOGGER,
                     30,
                     "llm.request.retrying",
                     "Retrying transient LLM request failure.",
-                    provider=self.provider_name,
+                    provider=self.provider_id,
+                    protocol=self.protocol,
+                    profile=self.profile_name,
                     model=model,
                     purpose=effective_request.purpose,
                     attempt=attempt,
                     max_attempts=max_attempts,
-                    category=exc.category,
+                    category=retry_exc.category,
                     delay_seconds=round(delay, 2),
                 )
                 if delay > 0:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -23,6 +23,7 @@ from task_factory.env_checks import EnvironmentReport
 from task_factory.env_checks import verify_environment
 from task_factory.errors import TaskFactoryError
 from task_factory.llm.factory import inspect_llm_configuration
+from task_factory.llm_cli import handle_llm_command, register_llm_subparser
 from task_factory.logging import configure_logging
 from task_factory.repo_verifier import RepositoryVerificationReport
 from task_factory.repo_verifier import verify_repository
@@ -244,10 +245,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output directory for discovery JSON and Markdown artifacts.",
     )
     discover_parser.add_argument(
-        "--provider",
-        choices=("openai", "gemini", "mock"),
+        "--llm-profile",
+        dest="llm_profile",
         default=None,
-        help="LLM provider backend (`openai` or `gemini`; `mock` requires test flag).",
+        help="Named LLM profile from config/llm_profiles.toml (defaults to active profile).",
+    )
+    discover_parser.add_argument(
+        "--provider",
+        default=None,
+        help="LLM provider ID (e.g., openrouter, huggingface, groq, ollama, gemini, openai, custom).",
+    )
+    discover_parser.add_argument(
+        "--protocol",
+        choices=("openai_compatible", "gemini"),
+        default=None,
+        help="Override LLM API protocol (`openai_compatible` or `gemini`).",
     )
     discover_parser.add_argument(
         "--model",
@@ -258,6 +270,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--base-url",
         default=None,
         help="Custom OpenAI-compatible or Gemini API base URL.",
+    )
+    discover_parser.add_argument(
+        "--cost-policy",
+        choices=("free-only", "local", "paid-allowed", "unknown"),
+        default=None,
+        help="Enforced cost policy (`free-only`, `local`, `paid-allowed`, `unknown`).",
+    )
+    discover_parser.add_argument(
+        "--allow-paid-consent",
+        action="store_true",
+        help="Explicit consent to run paid or unknown-price models under a free-only policy.",
+    )
+    discover_parser.add_argument(
+        "--enable-fallback",
+        action="store_true",
+        help="Enable configured fallback profile chain for this discovery run.",
+    )
+    discover_parser.add_argument(
+        "--structured-output-mode",
+        choices=("auto", "native_json", "prompt_json", "text"),
+        default=None,
+        help="Override JSON structured output handling mode.",
     )
     discover_parser.add_argument(
         "--candidate-count",
@@ -340,6 +374,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional explicit upstream git ref/tag paired with --upstream-remote-url.",
     )
 
+    # `llm` subcommand group
+    register_llm_subparser(subparsers, sub_common=sub_common)
+
     return parser
 
 
@@ -374,17 +411,34 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
         analyzer_ov["max_file_size_bytes"] = args.max_file_size_bytes
 
     llm_ov: dict[str, Any] = {}
-    if getattr(args, "provider", None) is not None:
-        llm_ov["provider"] = args.provider
-    if getattr(args, "model", None) is not None:
-        llm_ov["model"] = args.model
-    if getattr(args, "base_url", None) is not None:
-        llm_ov["api_base_url"] = args.base_url
-    if getattr(args, "max_requests", None) is not None:
+    if getattr(args, "llm_profile", None) is not None:
+        llm_ov["profile_name"] = args.llm_profile
+    if getattr(args, "profiles_path", None) is not None:
+        llm_ov["profiles_path"] = args.profiles_path
+    if getattr(args, "state_path", None) is not None:
+        llm_ov["state_path"] = args.state_path
+    if getattr(args, "command", None) != "llm":
+        if getattr(args, "provider", None) is not None:
+            llm_ov["provider"] = args.provider
+        if getattr(args, "protocol", None) is not None:
+            llm_ov["protocol"] = args.protocol
+        if getattr(args, "model", None) is not None:
+            llm_ov["model"] = args.model
+        if getattr(args, "base_url", None) is not None:
+            llm_ov["api_base_url"] = args.base_url
+        if getattr(args, "cost_policy", None) is not None:
+            llm_ov["cost_policy"] = args.cost_policy
+        if getattr(args, "allow_paid_consent", False):
+            llm_ov["allow_paid_consent"] = True
+        if getattr(args, "enable_fallback", False):
+            llm_ov["fallback_enabled"] = True
+        if getattr(args, "structured_output_mode", None) is not None:
+            llm_ov["structured_output_mode"] = args.structured_output_mode
+    if getattr(args, "max_requests", None) is not None and getattr(args, "command", None) != "llm":
         llm_ov["max_requests"] = args.max_requests
-    if getattr(args, "max_tokens", None) is not None:
+    if getattr(args, "max_tokens", None) is not None and getattr(args, "command", None) != "llm":
         llm_ov["max_total_tokens"] = args.max_tokens
-    if getattr(args, "max_output_tokens", None) is not None:
+    if getattr(args, "max_output_tokens", None) is not None and getattr(args, "command", None) != "llm":
         llm_ov["max_output_tokens"] = args.max_output_tokens
 
     discovery_ov: dict[str, Any] = {}
@@ -434,6 +488,8 @@ def main(
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     runner: CommandRunner | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    urlopen_fn: Callable[..., Any] | None = None,
 ) -> int:
     """Execute the `task-factory` CLI and return a POSIX exit code."""
     out = stdout if stdout is not None else sys.stdout
@@ -512,13 +568,19 @@ def main(
                 _print_env_text(env_report, out=out)
                 print("", file=out)
                 cred_note = (
-                    f"configured via {llm_info['credential_source_env_var']}"
-                    if llm_info["credential_configured"]
-                    else f"not set (checked {', '.join(llm_info['credential_env_candidates']) or 'none'})"
+                    "not required (auth_mode=none)"
+                    if llm_info["auth_mode"] == "none"
+                    else (
+                        f"configured via {llm_info['credential_source_env_var']}"
+                        if llm_info["credential_configured"]
+                        else f"not set (checked {', '.join(llm_info['credential_env_candidates']) or 'none'})"
+                    )
                 )
+                prof_note = f"profile={llm_info['profile_name']}, " if llm_info.get("profile_name") else ""
                 print(
-                    f"LLM Config:     provider={llm_info['provider']}, "
-                    f"model={llm_info['model']}, credentials={cred_note}",
+                    f"LLM Config:     {prof_note}provider={llm_info['provider']}, "
+                    f"protocol={llm_info['protocol']}, model={llm_info['model']}, "
+                    f"policy={llm_info['cost_policy']}, credentials={cred_note}",
                     file=out,
                 )
                 status_text = "READY" if overall_ok else "NOT READY"
@@ -547,6 +609,17 @@ def main(
             )
             _emit_discovery_report(discovery_report, json_mode=json_mode, out=out)
             return 0 if discovery_report.status != "insufficient_candidates" else 10
+
+        if args.command == "llm":
+            return handle_llm_command(
+                args,
+                config,
+                json_mode=json_mode,
+                out=out,
+                err=err,
+                input_fn=input_fn,
+                urlopen_fn=urlopen_fn,
+            )
 
         parser.error(f"Unknown command: {args.command}")
         return 2
@@ -756,7 +829,12 @@ def _emit_discovery_report(
     print("=== AI Feature Discovery ===", file=out)
     print(f"Repository:     {meta.repository_name}", file=out)
     print(f"Base Commit:    {meta.base_commit}", file=out)
-    print(f"LLM Provider:   {meta.provider} ({meta.model})", file=out)
+    print(
+        f"LLM Provider:   {meta.provider_id or meta.provider} ({meta.model}) "
+        f"[profile={meta.profile_name or 'direct'}, protocol={meta.protocol or 'unknown'}, "
+        f"policy={meta.cost_policy or 'unknown'}, fallback_used={meta.fallback_used}]",
+        file=out,
+    )
     print(
         f"Candidates:     {meta.total_candidates_generated} generated, "
         f"{meta.qualified_candidates_count} qualified, "

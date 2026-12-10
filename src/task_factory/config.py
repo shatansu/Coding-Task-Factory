@@ -15,13 +15,35 @@ from typing import Any
 from typing import Literal
 
 from task_factory.errors import ConfigurationError
+from task_factory.llm.presets import (
+    SUPPORTED_AUTH_MODES,
+    SUPPORTED_COST_POLICIES,
+    SUPPORTED_PROTOCOLS,
+    AuthMode,
+    CostPolicy,
+    ProtocolType,
+    get_provider_preset,
+    normalize_base_url,
+    resolve_protocol,
+    validate_endpoint_url,
+)
+from task_factory.llm.profiles import (
+    LLMProfile,
+    LLMProfileRegistry,
+    SUPPORTED_STRUCTURED_OUTPUT_MODES,
+    StructuredOutputMode,
+    default_state_path,
+    validate_api_key_env_name,
+    validate_custom_headers,
+    validate_profile_name,
+)
 from task_factory.logging import LogFormat
 from task_factory.logging import redact_sensitive_data
 
 ExecutionBackend = Literal["auto", "wsl", "native"]
 WorkspaceStrategy = Literal["git_clone"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
-LLMProviderName = Literal["openai", "gemini", "mock"]
+LLMProviderName = str
 LLMTransportMode = Literal["auto", "sdk", "http"]
 
 DEFAULT_REPO_PATH = Path("../pallets click repo/click")
@@ -485,39 +507,131 @@ class AnalyzerConfig:
 
 @dataclass(frozen=True)
 class LLMConfig:
-    """Provider-independent LLM configuration (credentials resolved from env at runtime)."""
+    """Provider-independent LLM configuration supporting named TOML profiles and env overrides."""
 
     provider: LLMProviderName = "openai"
+    protocol: ProtocolType | None = None
     model: str | None = None
     api_base_url: str | None = None
     api_key_env_var: str | None = None
+    auth_mode: AuthMode | None = None
+    custom_headers: dict[str, str] = field(default_factory=dict)
     timeout_seconds: int = 60
     max_retries: int = 2
     retry_backoff_seconds: float = 1.5
     max_requests: int = 24
     max_total_tokens: int = 250_000
     max_output_tokens: int = 2048
+    context_window_limit: int | None = None
     temperature: float = 0.2
     transport: LLMTransportMode = "auto"
+    structured_output_mode: StructuredOutputMode = "auto"
+    cost_policy: CostPolicy | None = None
+    allow_paid_consent: bool = False
+    profile_name: str | None = None
+    profiles_path: Path = Path("config/llm_profiles.toml")
+    state_path: Path | None = None
+    fallback_enabled: bool = False
+    fallback_profiles: tuple[str, ...] = ()
+
+    @property
+    def resolved_protocol(self) -> ProtocolType:
+        return resolve_protocol(self.provider, self.protocol)
+
+    @property
+    def resolved_auth_mode(self) -> AuthMode:
+        if self.auth_mode is not None:
+            return self.auth_mode
+        if self.resolved_protocol == "mock":
+            return "none"
+        if self.resolved_protocol == "gemini":
+            return "header_x_goog_api_key"
+        preset = get_provider_preset(self.provider)
+        return preset.default_auth_mode if preset is not None else "bearer_env"
+
+    @property
+    def resolved_cost_policy(self) -> CostPolicy:
+        if self.cost_policy is not None:
+            return self.cost_policy
+        preset = get_provider_preset(self.provider)
+        return preset.default_cost_policy if preset is not None else "unknown"
 
     def __post_init__(self) -> None:
         normalized_provider = _require_non_empty_str(
             self.provider, field_name="llm.provider"
         ).lower()
-        if normalized_provider not in ("openai", "gemini", "mock"):
+        if (
+            normalized_provider not in ("openai", "gemini", "mock", "custom")
+            and get_provider_preset(normalized_provider) is None
+            and self.api_base_url is None
+            and self.protocol is None
+        ):
             raise ConfigurationError(
-                f"Unsupported llm.provider: {self.provider!r}",
+                (
+                    f"Unsupported llm.provider {self.provider!r}: not a known preset and "
+                    "no api_base_url or protocol was configured."
+                ),
                 code="CONFIG_INVALID_LLM_PROVIDER",
                 details={"field": "llm.provider"},
-                hint="Choose one of: openai, gemini, mock.",
+                hint="Choose a preset provider or supply api_base_url/protocol for a custom compatible endpoint.",
             )
         object.__setattr__(self, "provider", normalized_provider)
 
-        for opt_attr in ("model", "api_base_url", "api_key_env_var"):
+        if self.protocol is not None:
+            raw_proto = str(self.protocol).strip().lower()
+            if not raw_proto:
+                object.__setattr__(self, "protocol", None)
+            elif raw_proto not in SUPPORTED_PROTOCOLS:
+                raise ConfigurationError(
+                    f"Unsupported llm.protocol: {self.protocol!r}",
+                    code="CONFIG_INVALID_LLM_PROTOCOL",
+                    details={"field": "llm.protocol"},
+                    hint=f"Choose one of: {', '.join(SUPPORTED_PROTOCOLS)}.",
+                )
+            else:
+                object.__setattr__(self, "protocol", raw_proto)
+
+        for opt_attr in ("model", "api_base_url", "api_key_env_var", "profile_name"):
             val = getattr(self, opt_attr)
             if val is not None:
                 cleaned = str(val).strip()
                 object.__setattr__(self, opt_attr, cleaned or None)
+
+        if self.profile_name is not None:
+            object.__setattr__(self, "profile_name", validate_profile_name(self.profile_name))
+
+        if self.api_base_url is not None:
+            validated_url = validate_endpoint_url(
+                self.api_base_url,
+                allow_local_http=True,
+                context="llm.api_base_url",
+            )
+            object.__setattr__(self, "api_base_url", validated_url)
+
+        if self.auth_mode is not None:
+            raw_auth = str(self.auth_mode).strip().lower()
+            if not raw_auth:
+                object.__setattr__(self, "auth_mode", None)
+            elif raw_auth not in SUPPORTED_AUTH_MODES:
+                raise ConfigurationError(
+                    f"Unsupported llm.auth_mode: {self.auth_mode!r}",
+                    code="CONFIG_INVALID_LLM_AUTH_MODE",
+                    details={"field": "llm.auth_mode"},
+                )
+            else:
+                object.__setattr__(self, "auth_mode", raw_auth)
+
+        if self.api_key_env_var is not None:
+            validate_api_key_env_name(
+                self.api_key_env_var,
+                auth_mode=self.resolved_auth_mode,
+            )
+
+        object.__setattr__(
+            self,
+            "custom_headers",
+            validate_custom_headers(dict(self.custom_headers or {})),
+        )
 
         object.__setattr__(
             self,
@@ -553,6 +667,18 @@ class LLMConfig:
             "max_output_tokens",
             _parse_positive_int(self.max_output_tokens, field_name="llm.max_output_tokens"),
         )
+        if self.context_window_limit is not None:
+            if isinstance(self.context_window_limit, str) and not self.context_window_limit.strip():
+                object.__setattr__(self, "context_window_limit", None)
+            else:
+                object.__setattr__(
+                    self,
+                    "context_window_limit",
+                    _parse_positive_int(
+                        self.context_window_limit,
+                        field_name="llm.context_window_limit",
+                    ),
+                )
         object.__setattr__(
             self,
             "temperature",
@@ -574,6 +700,63 @@ class LLMConfig:
                 hint="Choose one of: auto, sdk, http.",
             )
         object.__setattr__(self, "transport", normalized_transport)
+
+        normalized_mode = _require_non_empty_str(
+            self.structured_output_mode, field_name="llm.structured_output_mode"
+        ).lower()
+        if normalized_mode not in SUPPORTED_STRUCTURED_OUTPUT_MODES:
+            raise ConfigurationError(
+                f"Unsupported llm.structured_output_mode: {self.structured_output_mode!r}",
+                code="CONFIG_INVALID_STRUCTURED_OUTPUT_MODE",
+                details={"field": "llm.structured_output_mode"},
+            )
+        object.__setattr__(self, "structured_output_mode", normalized_mode)
+
+        if self.cost_policy is not None:
+            raw_cost = str(self.cost_policy).strip().lower()
+            if not raw_cost:
+                object.__setattr__(self, "cost_policy", None)
+            elif raw_cost not in SUPPORTED_COST_POLICIES:
+                raise ConfigurationError(
+                    f"Unsupported llm.cost_policy: {self.cost_policy!r}",
+                    code="CONFIG_INVALID_COST_POLICY",
+                    details={"field": "llm.cost_policy"},
+                )
+            else:
+                object.__setattr__(self, "cost_policy", raw_cost)
+
+        object.__setattr__(
+            self,
+            "allow_paid_consent",
+            _parse_bool(self.allow_paid_consent, field_name="llm.allow_paid_consent"),
+        )
+        object.__setattr__(
+            self,
+            "profiles_path",
+            _coerce_path(self.profiles_path, field_name="llm.profiles_path"),
+        )
+        if self.state_path is not None:
+            if isinstance(self.state_path, str) and not self.state_path.strip():
+                object.__setattr__(self, "state_path", None)
+            else:
+                object.__setattr__(
+                    self,
+                    "state_path",
+                    _coerce_path(self.state_path, field_name="llm.state_path"),
+                )
+        object.__setattr__(
+            self,
+            "fallback_enabled",
+            _parse_bool(self.fallback_enabled, field_name="llm.fallback_enabled"),
+        )
+        parsed_fallbacks = _parse_str_tuple(
+            self.fallback_profiles, field_name="llm.fallback_profiles"
+        )
+        object.__setattr__(
+            self,
+            "fallback_profiles",
+            tuple(validate_profile_name(item) for item in parsed_fallbacks),
+        )
 
 
 @dataclass(frozen=True)
@@ -809,7 +992,32 @@ class FactoryConfig:
                 file=resolved_log_file,
             ),
             analyzer=self.analyzer,
-            llm=self.llm,
+            llm=LLMConfig(
+                provider=self.llm.provider,
+                protocol=self.llm.protocol,
+                model=self.llm.model,
+                api_base_url=self.llm.api_base_url,
+                api_key_env_var=self.llm.api_key_env_var,
+                auth_mode=self.llm.auth_mode,
+                custom_headers=self.llm.custom_headers,
+                timeout_seconds=self.llm.timeout_seconds,
+                max_retries=self.llm.max_retries,
+                retry_backoff_seconds=self.llm.retry_backoff_seconds,
+                max_requests=self.llm.max_requests,
+                max_total_tokens=self.llm.max_total_tokens,
+                max_output_tokens=self.llm.max_output_tokens,
+                context_window_limit=self.llm.context_window_limit,
+                temperature=self.llm.temperature,
+                transport=self.llm.transport,
+                structured_output_mode=self.llm.structured_output_mode,
+                cost_policy=self.llm.cost_policy,
+                allow_paid_consent=self.llm.allow_paid_consent,
+                profile_name=self.llm.profile_name,
+                profiles_path=_resolve(self.llm.profiles_path),
+                state_path=_resolve(self.llm.state_path) if self.llm.state_path else None,
+                fallback_enabled=self.llm.fallback_enabled,
+                fallback_profiles=self.llm.fallback_profiles,
+            ),
             discovery=DiscoveryConfig(
                 profile_path=_resolve(self.discovery.profile_path),
                 allow_partial_profile=self.discovery.allow_partial_profile,
@@ -907,17 +1115,29 @@ class FactoryConfig:
         })
         llm_data = _expect_section(data, "llm", allowed_keys={
             "provider",
+            "protocol",
             "model",
             "api_base_url",
             "api_key_env_var",
+            "auth_mode",
+            "custom_headers",
             "timeout_seconds",
             "max_retries",
             "retry_backoff_seconds",
             "max_requests",
             "max_total_tokens",
             "max_output_tokens",
+            "context_window_limit",
             "temperature",
             "transport",
+            "structured_output_mode",
+            "cost_policy",
+            "allow_paid_consent",
+            "profile_name",
+            "profiles_path",
+            "state_path",
+            "fallback_enabled",
+            "fallback_profiles",
         })
         discovery_data = _expect_section(data, "discovery", allowed_keys={
             "profile_path",
@@ -1065,18 +1285,29 @@ def _env_to_nested_dict(env_map: Mapping[str, str]) -> dict[str, Any]:
         "CTF_ANALYZER_MAX_CODE_EXAMPLES_PER_FILE": ("analyzer", "max_code_examples_per_file"),
         "CTF_ANALYZER_USE_ISOLATED_WORKSPACE": ("analyzer", "use_isolated_workspace"),
         "CTF_LLM_PROVIDER": ("llm", "provider"),
+        "CTF_LLM_PROTOCOL": ("llm", "protocol"),
+        "CTF_LLM_PROFILE": ("llm", "profile_name"),
+        "CTF_LLM_PROFILES_PATH": ("llm", "profiles_path"),
+        "CTF_LLM_STATE_PATH": ("llm", "state_path"),
         "CTF_LLM_MODEL": ("llm", "model"),
         "CTF_LLM_BASE_URL": ("llm", "api_base_url"),
         "OPENAI_BASE_URL": ("llm", "api_base_url"),
         "CTF_LLM_API_KEY_ENV_VAR": ("llm", "api_key_env_var"),
+        "CTF_LLM_AUTH_MODE": ("llm", "auth_mode"),
         "CTF_LLM_TIMEOUT_SECONDS": ("llm", "timeout_seconds"),
         "CTF_LLM_MAX_RETRIES": ("llm", "max_retries"),
         "CTF_LLM_RETRY_BACKOFF_SECONDS": ("llm", "retry_backoff_seconds"),
         "CTF_LLM_MAX_REQUESTS": ("llm", "max_requests"),
         "CTF_LLM_MAX_TOTAL_TOKENS": ("llm", "max_total_tokens"),
         "CTF_LLM_MAX_OUTPUT_TOKENS": ("llm", "max_output_tokens"),
+        "CTF_LLM_CONTEXT_WINDOW_LIMIT": ("llm", "context_window_limit"),
         "CTF_LLM_TEMPERATURE": ("llm", "temperature"),
         "CTF_LLM_TRANSPORT": ("llm", "transport"),
+        "CTF_LLM_STRUCTURED_OUTPUT_MODE": ("llm", "structured_output_mode"),
+        "CTF_LLM_COST_POLICY": ("llm", "cost_policy"),
+        "CTF_LLM_ALLOW_PAID_CONSENT": ("llm", "allow_paid_consent"),
+        "CTF_LLM_FALLBACK_ENABLED": ("llm", "fallback_enabled"),
+        "CTF_LLM_FALLBACK_PROFILES": ("llm", "fallback_profiles"),
         "CTF_DISCOVERY_PROFILE_PATH": ("discovery", "profile_path"),
         "CTF_DISCOVERY_ALLOW_PARTIAL_PROFILE": ("discovery", "allow_partial_profile"),
         "CTF_DISCOVERY_CANDIDATE_POOL_SIZE": ("discovery", "candidate_pool_size"),
@@ -1104,10 +1335,6 @@ def _env_to_nested_dict(env_map: Mapping[str, str]) -> dict[str, Any]:
         if raw_val == "" and env_key in {
             "CTF_EXPECTED_VERSION",
             "CTF_LOG_FILE",
-            "CTF_LLM_MODEL",
-            "CTF_LLM_BASE_URL",
-            "OPENAI_BASE_URL",
-            "CTF_LLM_API_KEY_ENV_VAR",
             "CTF_DISCOVERY_UPSTREAM_SNAPSHOT_PATH",
             "CTF_DISCOVERY_UPSTREAM_REMOTE_URL",
             "CTF_DISCOVERY_UPSTREAM_REF",
@@ -1126,6 +1353,29 @@ def _env_to_nested_dict(env_map: Mapping[str, str]) -> dict[str, Any]:
     return {k: v for k, v in nested.items() if v != {}}
 
 
+def _profile_to_llm_dict(profile: LLMProfile) -> dict[str, Any]:
+    return {
+        "provider": profile.provider_id,
+        "protocol": profile.protocol,
+        "model": profile.model,
+        "api_base_url": profile.base_url,
+        "api_key_env_var": profile.api_key_env,
+        "auth_mode": profile.auth_mode,
+        "custom_headers": dict(profile.custom_headers),
+        "timeout_seconds": profile.timeout_seconds,
+        "max_retries": profile.max_retries,
+        "retry_backoff_seconds": profile.retry_backoff_seconds,
+        "max_requests": profile.max_requests,
+        "max_total_tokens": profile.max_total_tokens,
+        "max_output_tokens": profile.max_output_tokens,
+        "context_window_limit": profile.context_window_limit,
+        "temperature": profile.temperature,
+        "structured_output_mode": profile.structured_output_mode,
+        "cost_policy": profile.cost_policy,
+        "profile_name": profile.name,
+    }
+
+
 def load_config(
     *,
     config_path: Path | None = None,
@@ -1135,14 +1385,19 @@ def load_config(
     base_dir: Path | None = None,
     resolve_paths: bool = True,
 ) -> FactoryConfig:
-    """Load configuration with precedence: overrides > env > .env > TOML > defaults."""
+    """Load configuration with precedence: overrides > env > .env > TOML > active profile > defaults."""
     sources: list[str] = ["defaults"]
     data: dict[str, Any] = {}
     effective_base = base_dir
 
+    raw_toml_llm: dict[str, Any] = {}
     if config_path is not None:
         toml_cfg = FactoryConfig.from_toml(config_path)
         data = _deep_merge(data, toml_cfg.to_dict(redact_secrets=False))
+        with config_path.open("rb") as fh:
+            raw_toml = tomllib.load(fh)
+        if isinstance(raw_toml.get("llm"), Mapping):
+            raw_toml_llm = dict(raw_toml["llm"])
         sources.append(f"toml:{config_path}")
         if effective_base is None:
             effective_base = config_path.resolve().parent
@@ -1153,22 +1408,100 @@ def load_config(
         if candidate.is_file():
             resolved_env_file = candidate
 
-    merged_env: dict[str, str] = {}
+    dotenv_patch: dict[str, Any] = {}
     if resolved_env_file is not None:
-        merged_env.update(parse_env_file(resolved_env_file))
+        dotenv_values = parse_env_file(resolved_env_file)
+        dotenv_patch = _env_to_nested_dict(dotenv_values)
+        if dotenv_patch:
+            data = _deep_merge(data, dotenv_patch)
         sources.append(f"env_file:{resolved_env_file}")
 
     process_env = dict(os.environ if environ is None else environ)
-    merged_env.update(process_env)
-    env_patch = _env_to_nested_dict(merged_env)
-    if env_patch:
-        data = _deep_merge(data, env_patch)
+    proc_env_patch = _env_to_nested_dict(process_env)
+    if proc_env_patch:
+        data = _deep_merge(data, proc_env_patch)
         if any(k.startswith("CTF_") for k in process_env):
             sources.append("env")
 
     if overrides:
         data = _deep_merge(data, overrides)
         sources.append("cli_overrides")
+
+    llm_section = data.get("llm", {}) if isinstance(data.get("llm"), Mapping) else {}
+    anchor = (effective_base or Path.cwd()).expanduser().resolve()
+    raw_profiles_path = llm_section.get("profiles_path") or Path("config/llm_profiles.toml")
+    profiles_path = _coerce_path(raw_profiles_path, field_name="llm.profiles_path")
+    if not profiles_path.is_absolute():
+        profiles_path = (anchor / profiles_path).resolve()
+
+    raw_state_path = llm_section.get("state_path")
+    if raw_state_path:
+        state_path = _coerce_path(raw_state_path, field_name="llm.state_path")
+        if not state_path.is_absolute():
+            state_path = (anchor / state_path).resolve()
+    else:
+        state_path = default_state_path(profiles_path)
+
+    registry = LLMProfileRegistry(profiles_path=profiles_path, state_path=state_path)
+    state = registry.load_state()
+
+    merged_llm: dict[str, Any] = {}
+    applied_profiles: list[str] = []
+
+    if state.active_profile:
+        active_prof = registry.get_active_profile()
+        if active_prof is not None:
+            merged_llm = _profile_to_llm_dict(active_prof)
+            merged_llm["fallback_enabled"] = state.fallback_enabled
+            if state.fallback_profiles:
+                merged_llm["fallback_profiles"] = list(state.fallback_profiles)
+            applied_profiles.append(active_prof.name)
+    elif state.fallback_enabled or state.fallback_profiles:
+        merged_llm["fallback_enabled"] = state.fallback_enabled
+        if state.fallback_profiles:
+            merged_llm["fallback_profiles"] = list(state.fallback_profiles)
+
+    def _merge_llm_layer(current: dict[str, Any], layer: Mapping[str, Any]) -> dict[str, Any]:
+        if not layer:
+            return current
+        updated = dict(current)
+        prof_name = layer.get("profile_name")
+        if prof_name is not None and str(prof_name).strip():
+            prof = registry.get_profile(str(prof_name))
+            updated = _deep_merge(updated, _profile_to_llm_dict(prof))
+            if prof.name not in applied_profiles:
+                applied_profiles.append(prof.name)
+        cleaned = {k: v for k, v in layer.items() if k != "profile_name"}
+        if (
+            "provider" in cleaned
+            and str(cleaned["provider"]).lower() != str(updated.get("provider", "")).lower()
+        ):
+            if "protocol" not in cleaned:
+                updated["protocol"] = None
+            if "api_base_url" not in cleaned:
+                updated["api_base_url"] = None
+            if "api_key_env_var" not in cleaned:
+                updated["api_key_env_var"] = None
+            if "auth_mode" not in cleaned:
+                updated["auth_mode"] = None
+            if "cost_policy" not in cleaned:
+                updated["cost_policy"] = None
+            if not (prof_name is not None and str(prof_name).strip()):
+                updated["profile_name"] = None
+        return _deep_merge(updated, cleaned)
+
+    merged_llm = _merge_llm_layer(merged_llm, raw_toml_llm)
+    if isinstance(dotenv_patch.get("llm"), Mapping):
+        merged_llm = _merge_llm_layer(merged_llm, dotenv_patch["llm"])
+    if isinstance(proc_env_patch.get("llm"), Mapping):
+        merged_llm = _merge_llm_layer(merged_llm, proc_env_patch["llm"])
+    if isinstance((overrides or {}).get("llm"), Mapping):
+        merged_llm = _merge_llm_layer(merged_llm, (overrides or {})["llm"])
+
+    if merged_llm:
+        data["llm"] = merged_llm
+    if applied_profiles:
+        sources.insert(1, f"llm_profile:{applied_profiles[-1]}")
 
     data["config_source"] = " -> ".join(sources)
     cfg = FactoryConfig.from_dict(data, source=data["config_source"])

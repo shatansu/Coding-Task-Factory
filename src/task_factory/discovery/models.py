@@ -592,6 +592,13 @@ class DiscoveryRunMetadata:
     regeneration_rounds_used: int
     llm_budget: dict[str, Any]
     upstream_verification: UpstreamVerificationSummary
+    provider_id: str | None = None
+    protocol: str | None = None
+    profile_name: str | None = None
+    cost_policy: str | None = None
+    fallback_used: bool = False
+    fallback_profiles_configured: list[str] = field(default_factory=list)
+    providers_invoked: list[dict[str, Any]] = field(default_factory=list)
     limitations: list[str] = field(default_factory=list)
     emitted_files: dict[str, str] = field(default_factory=dict)
 
@@ -604,7 +611,14 @@ class DiscoveryRunMetadata:
             "finished_at": self.finished_at,
             "duration_seconds": round(self.duration_seconds, 3),
             "provider": self.provider,
+            "provider_id": self.provider_id or self.provider,
+            "protocol": self.protocol,
+            "profile_name": self.profile_name,
+            "cost_policy": self.cost_policy,
             "model": self.model,
+            "fallback_used": self.fallback_used,
+            "fallback_profiles_configured": list(self.fallback_profiles_configured),
+            "providers_invoked": list(self.providers_invoked),
             "repository_name": self.repository_name,
             "base_commit": self.base_commit,
             "profile_path": self.profile_path,

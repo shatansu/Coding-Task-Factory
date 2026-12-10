@@ -10,24 +10,23 @@ import urllib.error
 import urllib.request
 
 from task_factory.errors import LLMProviderError
-from task_factory.llm.base import LLMProvider, RawTransportResponse, sanitize_secret_text
+from task_factory.llm.base import (
+    LLMProvider,
+    RawTransportResponse,
+    TransportParamOverrides,
+    sanitize_secret_text,
+)
+from task_factory.llm.http_transport import (
+    detect_unsupported_parameter,
+    parse_retry_after as _parse_retry_after,
+    safe_urlopen,
+)
 from task_factory.llm.models import LLMBudgetTracker, LLMRequest, TokenUsage
+from task_factory.llm.presets import AuthMode, validate_endpoint_url
+from task_factory.llm.profiles import StructuredOutputMode, validate_custom_headers
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
-
-
-def _parse_retry_after(headers: Any) -> float | None:
-    if headers is None:
-        return None
-    raw = headers.get("Retry-After") or headers.get("retry-after")
-    if not raw:
-        return None
-    try:
-        val = float(str(raw).strip())
-        return val if val > 0 else None
-    except ValueError:
-        return None
 
 
 def _build_chat_completions_url(base_url: str | None) -> str:
@@ -35,6 +34,10 @@ def _build_chat_completions_url(base_url: str | None) -> str:
     if base.endswith("/chat/completions"):
         return base
     return f"{base}/chat/completions"
+
+
+def _default_urlopen(request: urllib.request.Request, *, timeout: int | float) -> Any:
+    return safe_urlopen(request, timeout=timeout)
 
 
 class OpenAIProvider(LLMProvider):
@@ -45,7 +48,7 @@ class OpenAIProvider(LLMProvider):
     def __init__(
         self,
         *,
-        api_key: str,
+        api_key: str | None = None,
         model: str | None = None,
         api_base_url: str | None = None,
         timeout_seconds: int = 60,
@@ -57,14 +60,29 @@ class OpenAIProvider(LLMProvider):
         budget: LLMBudgetTracker | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         urlopen_fn: Callable[..., Any] | None = None,
+        provider_id: str = "openai",
+        protocol: str = "openai_compatible",
+        profile_name: str | None = None,
+        cost_policy: str | None = None,
+        auth_mode: AuthMode = "bearer_env",
+        custom_headers: dict[str, str] | None = None,
+        structured_output_mode: StructuredOutputMode = "auto",
+        allow_local_http: bool = True,
     ) -> None:
-        if not api_key or not api_key.strip():
+        resolved_pid = provider_id.strip().lower() or "openai"
+        if auth_mode != "none" and (not api_key or not api_key.strip()):
             raise LLMProviderError(
-                "OpenAI provider requires a non-empty API key.",
-                provider=self.provider_name,
+                f"Provider '{resolved_pid}' requires a non-empty API key (auth_mode={auth_mode}).",
+                provider=resolved_pid,
                 category="authentication_error",
                 retryable=False,
             )
+        validated_url = validate_endpoint_url(
+            api_base_url,
+            allow_local_http=allow_local_http,
+            context=f"{resolved_pid} api_base_url",
+        )
+        validated_headers = validate_custom_headers(custom_headers)
         super().__init__(
             default_model=(model or DEFAULT_OPENAI_MODEL).strip(),
             timeout_seconds=timeout_seconds,
@@ -74,21 +92,35 @@ class OpenAIProvider(LLMProvider):
             default_max_output_tokens=default_max_output_tokens,
             budget=budget,
             sleep_fn=sleep_fn,
+            provider_id=resolved_pid,
+            protocol=protocol,
+            profile_name=profile_name,
+            cost_policy=cost_policy,
+            structured_output_mode=structured_output_mode,
         )
-        self._api_key = api_key.strip()
-        self.api_base_url = api_base_url.strip() if api_base_url else None
+        self._api_key = (api_key or "").strip()
+        self.auth_mode = auth_mode
+        self.custom_headers = validated_headers
+        self.api_base_url = validated_url
         self.transport = transport
-        self._urlopen_fn = urlopen_fn or urllib.request.urlopen
+        self._urlopen_fn = urlopen_fn or _default_urlopen
+
+    def _secrets(self) -> tuple[str, ...]:
+        return (self._api_key,) if self._api_key else ()
 
     def __repr__(self) -> str:
         return (
-            f"OpenAIProvider(model={self.default_model!r}, "
-            f"api_base_url={self.api_base_url!r}, transport={self.transport!r})"
+            f"OpenAIProvider(provider_id={self.provider_id!r}, model={self.default_model!r}, "
+            f"api_base_url={self.api_base_url!r}, auth_mode={self.auth_mode!r}, "
+            f"transport={self.transport!r})"
         )
 
     def _resolve_transport(self) -> Literal["sdk", "http"]:
         if self.transport in ("sdk", "http"):
             return self.transport
+        # When auth_mode='none' or custom headers are used, stdlib HTTP gives exact header control.
+        if self.auth_mode == "none" or self.custom_headers:
+            return "http"
         try:
             import openai  # type: ignore[import-not-found]  # noqa: F401
         except ImportError:
@@ -101,11 +133,23 @@ class OpenAIProvider(LLMProvider):
         *,
         model: str,
         temperature: float,
+        param_overrides: TransportParamOverrides | None = None,
     ) -> RawTransportResponse:
+        overrides = param_overrides or TransportParamOverrides()
         selected = self._resolve_transport()
         if selected == "sdk":
-            return self._invoke_sdk(request, model=model, temperature=temperature)
-        return self._invoke_http(request, model=model, temperature=temperature)
+            return self._invoke_sdk(
+                request,
+                model=model,
+                temperature=temperature,
+                param_overrides=overrides,
+            )
+        return self._invoke_http(
+            request,
+            model=model,
+            temperature=temperature,
+            param_overrides=overrides,
+        )
 
     def _invoke_sdk(
         self,
@@ -113,35 +157,43 @@ class OpenAIProvider(LLMProvider):
         *,
         model: str,
         temperature: float,
+        param_overrides: TransportParamOverrides | None = None,
     ) -> RawTransportResponse:
+        overrides = param_overrides or TransportParamOverrides()
         try:
             import openai  # type: ignore[import-not-found]
         except ImportError as exc:
             raise LLMProviderError(
                 "OpenAI Python SDK transport was explicitly requested, but the 'openai' package is not installed.",
-                provider=self.provider_name,
+                provider=self.provider_id,
                 category="configuration_error",
                 retryable=False,
                 hint="Install optional dependencies (`pip install -e .[llm]`) or use transport='auto'/'http'.",
             ) from exc
 
         client_kwargs: dict[str, Any] = {
-            "api_key": self._api_key,
+            "api_key": self._api_key or "not-required",
             "timeout": float(self.timeout_seconds),
             "max_retries": 0,
         }
         if self.api_base_url:
             client_kwargs["base_url"] = self.api_base_url
+        if self.custom_headers:
+            client_kwargs["default_headers"] = dict(self.custom_headers)
 
         client = openai.OpenAI(**client_kwargs)
         create_kwargs: dict[str, Any] = {
             "model": model,
             "messages": [msg.to_dict() for msg in request.messages],
-            "temperature": temperature,
         }
+        if not overrides.omit_temperature:
+            create_kwargs["temperature"] = temperature
         if request.max_output_tokens is not None:
-            create_kwargs["max_tokens"] = request.max_output_tokens
-        if request.response_format == "json":
+            if overrides.token_limit_mode == "max_tokens":
+                create_kwargs["max_tokens"] = request.max_output_tokens
+            elif overrides.token_limit_mode == "max_completion_tokens":
+                create_kwargs["max_completion_tokens"] = request.max_output_tokens
+        if request.response_format == "json" and overrides.send_response_format:
             create_kwargs["response_format"] = {"type": "json_object"}
 
         try:
@@ -177,7 +229,7 @@ class OpenAIProvider(LLMProvider):
         )
 
     def _map_sdk_exception(self, openai_mod: Any, exc: Exception) -> LLMProviderError:
-        safe_msg = sanitize_secret_text(str(exc), secrets=(self._api_key,))
+        safe_msg = sanitize_secret_text(str(exc), secrets=self._secrets())
         auth_errors = tuple(
             err
             for err in (
@@ -188,12 +240,12 @@ class OpenAIProvider(LLMProvider):
         )
         if auth_errors and isinstance(exc, auth_errors):
             return LLMProviderError(
-                f"OpenAI authentication failed: {safe_msg}",
-                provider=self.provider_name,
+                f"{self.provider_id} authentication failed: {safe_msg}",
+                provider=self.provider_id,
                 category="authentication_error",
                 status_code=getattr(exc, "status_code", 401),
                 retryable=False,
-                hint="Verify your OpenAI API key and account permissions.",
+                hint=f"Verify credentials and permissions for {self.provider_id}.",
             )
 
         rate_limit_cls = getattr(openai_mod, "RateLimitError", None)
@@ -201,8 +253,8 @@ class OpenAIProvider(LLMProvider):
             resp = getattr(exc, "response", None)
             retry_after = _parse_retry_after(getattr(resp, "headers", None))
             return LLMProviderError(
-                f"OpenAI rate limit exceeded: {safe_msg}",
-                provider=self.provider_name,
+                f"{self.provider_id} rate limit exceeded: {safe_msg}",
+                provider=self.provider_id,
                 category="rate_limit",
                 status_code=getattr(exc, "status_code", 429),
                 retryable=True,
@@ -212,8 +264,8 @@ class OpenAIProvider(LLMProvider):
         timeout_cls = getattr(openai_mod, "APITimeoutError", None)
         if isinstance(timeout_cls, type) and isinstance(exc, timeout_cls):
             return LLMProviderError(
-                f"OpenAI request timed out after {self.timeout_seconds}s: {safe_msg}",
-                provider=self.provider_name,
+                f"{self.provider_id} request timed out after {self.timeout_seconds}s: {safe_msg}",
+                provider=self.provider_id,
                 category="timeout",
                 retryable=True,
             )
@@ -221,8 +273,8 @@ class OpenAIProvider(LLMProvider):
         conn_cls = getattr(openai_mod, "APIConnectionError", None)
         if isinstance(conn_cls, type) and isinstance(exc, conn_cls):
             return LLMProviderError(
-                f"OpenAI network connection failed: {safe_msg}",
-                provider=self.provider_name,
+                f"{self.provider_id} network connection failed: {safe_msg}",
+                provider=self.provider_id,
                 category="connection_error",
                 retryable=True,
             )
@@ -230,18 +282,28 @@ class OpenAIProvider(LLMProvider):
         status_cls = getattr(openai_mod, "APIStatusError", None)
         if isinstance(status_cls, type) and isinstance(exc, status_cls):
             status_code = getattr(exc, "status_code", None)
+            unsupported = detect_unsupported_parameter(status_code=status_code, message=safe_msg)
+            if unsupported is not None:
+                return LLMProviderError(
+                    f"{self.provider_id} HTTP {status_code} unsupported parameter '{unsupported}': {safe_msg}",
+                    provider=self.provider_id,
+                    category="unsupported_parameter",
+                    status_code=status_code,
+                    retryable=True,
+                    details={"unsupported_parameter": unsupported},
+                )
             retryable = bool(status_code is not None and (status_code >= 500 or status_code == 429))
             return LLMProviderError(
-                f"OpenAI API returned status {status_code}: {safe_msg}",
-                provider=self.provider_name,
+                f"{self.provider_id} API returned status {status_code}: {safe_msg}",
+                provider=self.provider_id,
                 category=f"http_{status_code or 'error'}",
                 status_code=status_code,
                 retryable=retryable,
             )
 
         return LLMProviderError(
-            f"OpenAI SDK error: {safe_msg}",
-            provider=self.provider_name,
+            f"{self.provider_id} SDK error: {safe_msg}",
+            provider=self.provider_id,
             category="provider_error",
             retryable=False,
         )
@@ -252,29 +314,41 @@ class OpenAIProvider(LLMProvider):
         *,
         model: str,
         temperature: float,
+        param_overrides: TransportParamOverrides | None = None,
     ) -> RawTransportResponse:
+        overrides = param_overrides or TransportParamOverrides()
         url = _build_chat_completions_url(self.api_base_url)
         body: dict[str, Any] = {
             "model": model,
             "messages": [msg.to_dict() for msg in request.messages],
-            "temperature": temperature,
         }
+        if not overrides.omit_temperature:
+            body["temperature"] = temperature
         if request.max_output_tokens is not None:
-            body["max_tokens"] = request.max_output_tokens
-        if request.response_format == "json":
+            if overrides.token_limit_mode == "max_tokens":
+                body["max_tokens"] = request.max_output_tokens
+            elif overrides.token_limit_mode == "max_completion_tokens":
+                body["max_completion_tokens"] = request.max_output_tokens
+        if request.response_format == "json" and overrides.send_response_format:
             body["response_format"] = {"type": "json_object"}
+
+        headers: dict[str, str] = dict(self.custom_headers)
+        headers.update(
+            {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "coding-task-factory/0.1",
+            }
+        )
+        if self.auth_mode != "none" and self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
 
         encoded = json.dumps(body).encode("utf-8")
         http_req = urllib.request.Request(
             url,
             data=encoded,
             method="POST",
-            headers={
-                "Authorization": f"Bearer {self._api_key}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "User-Agent": "coding-task-factory/0.1",
-            },
+            headers=headers,
         )
 
         try:
@@ -286,58 +360,68 @@ class OpenAIProvider(LLMProvider):
         except urllib.error.HTTPError as exc:
             err_body = ""
             try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                err_body = exc.read().decode("utf-8", errors="replace")[:500]
             except Exception:
                 err_body = str(exc.reason)
             finally:
                 exc.close()
-            safe_msg = sanitize_secret_text(err_body, secrets=(self._api_key,))
+            safe_msg = sanitize_secret_text(err_body, secrets=self._secrets())
             retry_after = _parse_retry_after(getattr(exc, "headers", None))
             if exc.code in (401, 403):
                 raise LLMProviderError(
-                    f"OpenAI HTTP {exc.code} authentication failed: {safe_msg}",
-                    provider=self.provider_name,
+                    f"{self.provider_id} HTTP {exc.code} authentication failed: {safe_msg}",
+                    provider=self.provider_id,
                     category="authentication_error",
                     status_code=exc.code,
                     retryable=False,
-                    hint="Verify your OpenAI API key and permissions.",
+                    hint=f"Verify credentials and permissions for {self.provider_id}.",
                 ) from exc
             if exc.code == 429:
                 raise LLMProviderError(
-                    f"OpenAI HTTP 429 rate limit exceeded: {safe_msg}",
-                    provider=self.provider_name,
+                    f"{self.provider_id} HTTP 429 rate limit exceeded: {safe_msg}",
+                    provider=self.provider_id,
                     category="rate_limit",
                     status_code=429,
                     retryable=True,
                     details={"retry_after_seconds": retry_after} if retry_after else None,
                 ) from exc
+            unsupported = detect_unsupported_parameter(status_code=exc.code, message=safe_msg)
+            if unsupported is not None:
+                raise LLMProviderError(
+                    f"{self.provider_id} HTTP {exc.code} unsupported parameter '{unsupported}': {safe_msg}",
+                    provider=self.provider_id,
+                    category="unsupported_parameter",
+                    status_code=exc.code,
+                    retryable=True,
+                    details={"unsupported_parameter": unsupported},
+                ) from exc
             retryable = exc.code >= 500 or exc.code == 408
             raise LLMProviderError(
-                f"OpenAI HTTP {exc.code} error: {safe_msg}",
-                provider=self.provider_name,
+                f"{self.provider_id} HTTP {exc.code} error: {safe_msg}",
+                provider=self.provider_id,
                 category=f"http_{exc.code}",
                 status_code=exc.code,
                 retryable=retryable,
             ) from exc
         except (TimeoutError, socket.timeout) as exc:
             raise LLMProviderError(
-                f"OpenAI HTTP request timed out after {self.timeout_seconds}s.",
-                provider=self.provider_name,
+                f"{self.provider_id} HTTP request timed out after {self.timeout_seconds}s.",
+                provider=self.provider_id,
                 category="timeout",
                 retryable=True,
             ) from exc
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, (TimeoutError, socket.timeout)):
                 raise LLMProviderError(
-                    f"OpenAI HTTP request timed out after {self.timeout_seconds}s.",
-                    provider=self.provider_name,
+                    f"{self.provider_id} HTTP request timed out after {self.timeout_seconds}s.",
+                    provider=self.provider_id,
                     category="timeout",
                     retryable=True,
                 ) from exc
-            safe_reason = sanitize_secret_text(str(exc.reason), secrets=(self._api_key,))
+            safe_reason = sanitize_secret_text(str(exc.reason), secrets=self._secrets())
             raise LLMProviderError(
-                f"OpenAI HTTP connection failed: {safe_reason}",
-                provider=self.provider_name,
+                f"{self.provider_id} HTTP connection failed: {safe_reason}",
+                provider=self.provider_id,
                 category="connection_error",
                 retryable=True,
             ) from exc
@@ -363,7 +447,14 @@ class OpenAIProvider(LLMProvider):
         choice = choices[0]
         message = choice.get("message") if isinstance(choice, dict) else {}
         content = message.get("content") if isinstance(message, dict) else ""
-        if content is None:
+        if isinstance(content, list):
+            parts = [
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict) and "text" in part
+            ]
+            content = "\n".join(parts)
+        elif content is None:
             content = ""
         usage_map = payload.get("usage") if isinstance(payload, dict) else {}
         if not isinstance(usage_map, dict):

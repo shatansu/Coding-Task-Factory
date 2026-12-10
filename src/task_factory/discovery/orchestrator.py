@@ -169,7 +169,9 @@ def run_discovery_pipeline(
         "Starting Phase 3 feature discovery pipeline.",
         repository=profile.repository_name,
         base_commit=profile.base_commit,
-        provider=provider.provider_name,
+        provider=provider.provider_id,
+        protocol=provider.protocol,
+        profile=provider.profile_name or config.llm.profile_name,
         model=provider.default_model,
         candidate_pool_size=config.discovery.candidate_pool_size,
         selected_count=config.discovery.selected_count,
@@ -328,6 +330,13 @@ def run_discovery_pipeline(
     duration = time.monotonic() - started_mono
     qualified_count = sum(1 for c in all_candidates if c.mandatory_gates_passed)
 
+    targets_invoked = list(provider.budget.per_target_attempts.values())
+    fallback_used = len(targets_invoked) > 1 or any(
+        item.get("profile_name")
+        and provider.profile_name
+        and item.get("profile_name") != provider.profile_name
+        for item in targets_invoked
+    )
     run_metadata = DiscoveryRunMetadata(
         schema_version=DISCOVERY_SCHEMA_VERSION,
         run_id=uuid4().hex[:12],
@@ -335,8 +344,17 @@ def run_discovery_pipeline(
         started_at=started_at,
         finished_at=finished_at,
         duration_seconds=duration,
-        provider=provider.provider_name,
+        provider=provider.provider_id,
+        provider_id=provider.provider_id,
+        protocol=provider.protocol,
+        profile_name=provider.profile_name or config.llm.profile_name,
+        cost_policy=provider.cost_policy or config.llm.resolved_cost_policy,
         model=provider.default_model,
+        fallback_used=fallback_used,
+        fallback_profiles_configured=list(config.llm.fallback_profiles)
+        if config.llm.fallback_enabled
+        else [],
+        providers_invoked=targets_invoked,
         repository_name=profile.repository_name,
         base_commit=profile.base_commit,
         profile_path=str(profile_path),
