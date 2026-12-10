@@ -72,14 +72,14 @@ _TEMPERATURE_RE = re.compile(
     r"(unsupported|invalid|unknown|unrecognized).{0,40}(temperature)",
     flags=re.IGNORECASE | re.DOTALL,
 )
-_MAX_COMPLETION_RE = re.compile(
-    r"(max_completion_tokens).{0,80}(not supported|unsupported|unknown|unrecognized)|"
-    r"(unsupported|unknown|unrecognized).{0,40}(max_completion_tokens)",
+_MAX_TOKENS_RE = re.compile(
+    r"(max_tokens|maxoutputtokens).{0,80}(not supported|unsupported|invalid|use ['\"]?max_completion_tokens['\"]?|unknown|unrecognized)|"
+    r"(unsupported|invalid|unknown|unrecognized).{0,30}(max_tokens|maxoutputtokens)",
     flags=re.IGNORECASE | re.DOTALL,
 )
-_MAX_TOKENS_RE = re.compile(
-    r"(max_tokens|maxoutputtokens).{0,80}(not supported|unsupported|use ['\"]?max_completion_tokens['\"]?|unknown|unrecognized)|"
-    r"(unsupported|unknown|unrecognized).{0,40}(max_tokens|maxoutputtokens)",
+_MAX_COMPLETION_RE = re.compile(
+    r"(max_completion_tokens).{0,60}(not supported|unsupported|invalid|unknown|unrecognized)|"
+    r"(unsupported|invalid|unknown|unrecognized)\s+(?:parameter|field)?[:\s]*['\"]?max_completion_tokens['\"]?",
     flags=re.IGNORECASE | re.DOTALL,
 )
 
@@ -95,10 +95,10 @@ def detect_unsupported_parameter(
     text = message or ""
     if _RESPONSE_FORMAT_RE.search(text):
         return "response_format"
-    if _MAX_COMPLETION_RE.search(text):
-        return "max_completion_tokens"
     if _MAX_TOKENS_RE.search(text):
         return "max_tokens"
+    if _MAX_COMPLETION_RE.search(text):
+        return "max_completion_tokens"
     if _TEMPERATURE_RE.search(text):
         return "temperature"
     return None

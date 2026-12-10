@@ -27,6 +27,7 @@ class MockLLMProvider(LLMProvider):
         max_retries: int = 2,
         retry_backoff_seconds: float = 0.0,
         default_max_output_tokens: int = 256,
+        context_window_limit: int | None = None,
         budget: LLMBudgetTracker | None = None,
         sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
@@ -37,6 +38,7 @@ class MockLLMProvider(LLMProvider):
             retry_backoff_seconds=retry_backoff_seconds,
             default_temperature=0.0,
             default_max_output_tokens=default_max_output_tokens,
+            context_window_limit=context_window_limit,
             budget=budget,
             sleep_fn=sleep_fn or (lambda _s: None),
         )

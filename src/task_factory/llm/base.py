@@ -157,7 +157,7 @@ class TransportParamOverrides:
     """Per-attempt parameter adaptations applied when a provider rejects optional parameters."""
 
     omit_temperature: bool = False
-    token_limit_mode: Literal["max_tokens", "max_completion_tokens", "omit"] = "max_tokens"
+    token_limit_mode: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     send_response_format: bool = True
 
 
@@ -213,6 +213,7 @@ class LLMProvider(ABC):
         profile_name: str | None = None,
         cost_policy: str | None = None,
         structured_output_mode: Literal["auto", "native_json", "prompt_json", "text"] = "auto",
+        context_window_limit: int | None = None,
     ) -> None:
         self.default_model = default_model
         self.timeout_seconds = timeout_seconds
@@ -220,6 +221,11 @@ class LLMProvider(ABC):
         self.retry_backoff_seconds = retry_backoff_seconds
         self.default_temperature = default_temperature
         self.default_max_output_tokens = max(1, int(default_max_output_tokens))
+        if context_window_limit is not None and int(context_window_limit) <= 0:
+            raise ValueError("context_window_limit must be a positive integer when set.")
+        self.context_window_limit: int | None = (
+            int(context_window_limit) if context_window_limit is not None else None
+        )
         self.budget = budget or LLMBudgetTracker(max_requests=24, max_total_tokens=250_000)
         self._sleep_fn = sleep_fn or time.sleep
         resolved_pid = (provider_id or self.provider_name).strip().lower()
@@ -260,6 +266,47 @@ class LLMProvider(ABC):
             )
         return self._invoke_transport(request, model=model, temperature=temperature)
 
+    def check_context_window(
+        self,
+        request: LLMRequest,
+        *,
+        max_output_tokens: int | None = None,
+    ) -> None:
+        """Enforce configured context_window_limit BEFORE consuming budget or calling transport."""
+        if self.context_window_limit is None:
+            return
+        out_tokens = (
+            max_output_tokens
+            if max_output_tokens is not None
+            else (
+                request.max_output_tokens
+                if request.max_output_tokens is not None
+                else self.default_max_output_tokens
+            )
+        )
+        est_input = request.estimated_input_tokens()
+        required = est_input + out_tokens
+        if required > self.context_window_limit:
+            raise LLMProviderError(
+                (
+                    f"Request estimated size ({required} tokens = {est_input} est. input + "
+                    f"{out_tokens} max output) exceeds configured context_window_limit "
+                    f"({self.context_window_limit}) for {self.provider_id}/{request.model or self.default_model}."
+                ),
+                provider=self.provider_id,
+                category="context_window_exceeded",
+                retryable=False,
+                details={
+                    "purpose": request.purpose,
+                    "estimated_input_tokens": est_input,
+                    "max_output_tokens": out_tokens,
+                    "required_tokens": required,
+                    "context_window_limit": self.context_window_limit,
+                    "model": request.model or self.default_model,
+                },
+                hint="Reduce context budget, lower max_output_tokens, or choose a model with a larger context window.",
+            )
+
     def _adapt_on_unsupported_param(
         self,
         *,
@@ -286,20 +333,20 @@ class LLMProvider(ABC):
         if param == "temperature" and not overrides.omit_temperature:
             adapted.append("temperature->omitted")
             return request, replace(overrides, omit_temperature=True)
-        if param == "max_tokens":
+        if param == "max_tokens" and self.protocol != "gemini":
             if overrides.token_limit_mode == "max_tokens":
                 adapted.append("max_tokens->max_completion_tokens")
                 return request, replace(overrides, token_limit_mode="max_completion_tokens")
-            if overrides.token_limit_mode == "max_completion_tokens":
-                adapted.append("max_tokens->omitted")
-                return request, replace(overrides, token_limit_mode="omit")
-        if param == "max_completion_tokens" and overrides.token_limit_mode != "omit":
-            adapted.append("max_completion_tokens->omitted")
-            return request, replace(overrides, token_limit_mode="omit")
+        # Never omit max_output_tokens limits; reject incompatible models instead.
         return None
 
-    def generate(self, request: LLMRequest) -> LLMResponse:
-        """Execute a budgeted, retry-controlled request preserving strict transport limits."""
+    def generate(
+        self,
+        request: LLMRequest,
+        *,
+        _record_logical_request: bool = True,
+    ) -> LLMResponse:
+        """Execute a budgeted, context-checked, retry-controlled request preserving strict limits."""
         model = request.model or self.default_model
         temperature = (
             request.temperature if request.temperature is not None else self.default_temperature
@@ -336,6 +383,16 @@ class LLMProvider(ABC):
         cumulative_usage = TokenUsage()
 
         for attempt in range(1, max_attempts + 1):
+            try:
+                self.check_context_window(
+                    effective_request,
+                    max_output_tokens=effective_max_output,
+                )
+            except LLMProviderError:
+                if _record_logical_request:
+                    self.budget.finish_logical_request(purpose=effective_request.purpose)
+                raise
+
             reserved_tokens = self.budget.reserve_attempt(
                 provider=self.provider_id,
                 purpose=effective_request.purpose,
@@ -380,7 +437,8 @@ class LLMProvider(ABC):
                         purpose=effective_request.purpose,
                     )
 
-                self.budget.finish_logical_request(purpose=effective_request.purpose)
+                if _record_logical_request:
+                    self.budget.finish_logical_request(purpose=effective_request.purpose)
                 latency_ms = (time.monotonic() - started) * 1000.0
                 unique_adapted = tuple(dict.fromkeys([*adapted, *raw.adapted_parameters]))
                 log_event(
@@ -441,19 +499,29 @@ class LLMProvider(ABC):
                         effective_request, overrides = adaptation
                         est_input = effective_request.estimated_input_tokens()
                     else:
+                        param = str(exc.details.get("unsupported_parameter", "") or "")
+                        msg = exc.message
+                        hint = exc.hint
+                        if param in ("max_tokens", "max_completion_tokens"):
+                            msg = (
+                                f"{exc.message} Bounded output token limit enforcement cannot be removed; "
+                                "rejecting incompatible model."
+                            )
+                            hint = "Choose a compatible model supporting max_tokens or max_completion_tokens."
                         retry_exc = LLMProviderError(
-                            exc.message,
+                            msg,
                             provider=exc.provider,
                             category=exc.category,
                             status_code=exc.status_code,
                             retryable=False,
                             details=exc.details,
-                            hint=exc.hint,
+                            hint=hint,
                         )
 
                 last_error = retry_exc
                 if not retry_exc.retryable or attempt >= max_attempts:
-                    self.budget.finish_logical_request(purpose=effective_request.purpose)
+                    if _record_logical_request:
+                        self.budget.finish_logical_request(purpose=effective_request.purpose)
                     log_event(
                         LOGGER,
                         40,
@@ -473,29 +541,40 @@ class LLMProvider(ABC):
                         raise retry_exc from exc
                     raise
 
-                # Verify remaining request and token budget BEFORE sleeping for a retry.
+                # Enforce context window and remaining request/token budget BEFORE sleeping or retrying.
                 try:
+                    self.check_context_window(
+                        effective_request,
+                        max_output_tokens=effective_max_output,
+                    )
                     self.budget.check_before_request(
                         provider=self.provider_id,
                         purpose=effective_request.purpose,
                         estimated_input_tokens=est_input,
                         reserved_output_tokens=effective_max_output,
                     )
-                except LLMProviderError as budget_exc:
-                    self.budget.finish_logical_request(purpose=effective_request.purpose)
+                except LLMProviderError as guard_exc:
+                    if _record_logical_request:
+                        self.budget.finish_logical_request(purpose=effective_request.purpose)
+                    event_name = (
+                        "llm.request.context_window_exceeded_on_retry"
+                        if guard_exc.category == "context_window_exceeded"
+                        else "llm.request.budget_exhausted_on_retry"
+                    )
                     log_event(
                         LOGGER,
                         40,
-                        "llm.request.budget_exhausted_on_retry",
-                        "Aborting LLM retry because transport/token budget is exhausted.",
+                        event_name,
+                        "Aborting LLM retry before transport due to limit guard.",
                         provider=self.provider_id,
                         protocol=self.protocol,
                         profile=self.profile_name,
                         model=model,
                         purpose=effective_request.purpose,
                         attempts=attempt,
+                        category=guard_exc.category,
                     )
-                    raise budget_exc from retry_exc
+                    raise guard_exc from retry_exc
 
                 delay = (
                     0.0

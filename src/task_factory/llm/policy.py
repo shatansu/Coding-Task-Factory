@@ -9,7 +9,7 @@ from task_factory.errors import LLMProviderError
 from task_factory.llm.model_catalog import DiscoveredModel, PricingStatus
 from task_factory.llm.presets import CostPolicy
 
-EffectivePricingTier = Literal["local", "free", "free_declared", "paid", "unknown"]
+EffectivePricingTier = Literal["local", "free", "paid", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,8 @@ def resolve_pricing_tier(
     catalog_entry: DiscoveredModel | None = None,
     catalog_pricing_status: PricingStatus | None = None,
 ) -> EffectivePricingTier:
-    """Determine conservative pricing tier from localness, verified catalog metadata, and policy."""
+    """Determine conservative pricing tier strictly from localness and verified catalog pricing."""
+    del provider_id, model
     if is_local_endpoint:
         return "local"
 
@@ -62,18 +63,6 @@ def resolve_pricing_tier(
 
     if declared_cost_policy == "paid-allowed":
         return "paid"
-    if declared_cost_policy == "unknown":
-        return "unknown"
-
-    normalized_pid = provider_id.strip().lower()
-    cleaned_model = model.strip().lower()
-    if declared_cost_policy == "free-only":
-        if normalized_pid == "openrouter" and (
-            cleaned_model.endswith(":free") or cleaned_model == "openrouter/free"
-        ):
-            return "free_declared"
-        return "unknown"
-
     return "unknown"
 
 
@@ -113,14 +102,14 @@ def evaluate_cost_policy(
         )
 
     if effective_policy == "free-only":
-        if tier in ("local", "free", "free_declared"):
+        if tier in ("local", "free"):
             return PolicyAssessment(
                 allowed=True,
                 effective_policy=effective_policy,
                 pricing_tier=tier,
                 requires_paid_consent=False,
                 consent_granted=allow_paid_consent,
-                reason=f"Target permitted under 'free-only' policy (tier={tier}).",
+                reason=f"Target permitted under 'free-only' policy (verified tier={tier}).",
             )
         if allow_paid_consent and not is_fallback:
             return PolicyAssessment(

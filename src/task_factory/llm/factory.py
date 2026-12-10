@@ -13,10 +13,16 @@ from task_factory.llm.base import LLMProvider
 from task_factory.llm.fallback import FallbackLLMProvider
 from task_factory.llm.gemini_provider import DEFAULT_GEMINI_MODEL, GeminiProvider
 from task_factory.llm.mock_provider import MockLLMProvider
+from task_factory.llm.model_catalog import (
+    DiscoveredModel,
+    ModelCatalogResult,
+    list_provider_models,
+)
 from task_factory.llm.models import LLMBudgetTracker
 from task_factory.llm.openai_provider import DEFAULT_OPENAI_MODEL, OpenAIProvider
 from task_factory.llm.policy import enforce_cost_policy
 from task_factory.llm.presets import (
+    AuthMode,
     get_provider_preset,
     is_local_hostname,
     resolve_protocol,
@@ -68,7 +74,7 @@ def llm_config_from_profile(
 
 
 def resolve_candidate_env_vars(config: LLMConfig) -> tuple[str, ...]:
-    """Return ordered environment variable names checked strictly for this provider."""
+    """Return ordered environment variable names scoped strictly to this provider."""
     if config.resolved_auth_mode == "none" or config.resolved_protocol == "mock":
         return ()
     if config.api_key_env_var:
@@ -76,7 +82,7 @@ def resolve_candidate_env_vars(config: LLMConfig) -> tuple[str, ...]:
     preset = get_provider_preset(config.provider)
     if preset is not None and preset.default_api_key_env_vars:
         return preset.default_api_key_env_vars
-    return ("CTF_LLM_API_KEY",)
+    return ()
 
 
 def resolve_api_key(
@@ -181,6 +187,43 @@ def inspect_llm_configuration(
     }
 
 
+def _resolve_catalog_entry_cached(
+    *,
+    provider_id: str,
+    protocol: str,
+    base_url: str | None,
+    api_key: str | None,
+    auth_mode: AuthMode,
+    custom_headers: dict[str, str],
+    timeout_seconds: int,
+    model: str,
+    urlopen_fn: Callable[..., Any] | None,
+    catalog_cache: dict[tuple[str, str, str], ModelCatalogResult | None],
+) -> DiscoveredModel | None:
+    cache_key = (provider_id, protocol, base_url or "")
+    if cache_key not in catalog_cache:
+        try:
+            catalog_cache[cache_key] = list_provider_models(
+                provider_id=provider_id,
+                protocol=protocol,
+                base_url=base_url,
+                api_key=api_key,
+                auth_mode=auth_mode,
+                custom_headers=custom_headers,
+                timeout_seconds=min(20, timeout_seconds),
+                urlopen_fn=urlopen_fn,
+            )
+        except LLMProviderError as exc:
+            if exc.category in ("authentication_error", "redirect_blocked"):
+                raise
+            catalog_cache[cache_key] = None
+
+    cached = catalog_cache.get(cache_key)
+    if cached is None or not cached.models_endpoint_supported:
+        return None
+    return cached.find_model(model)
+
+
 def create_single_llm_provider(
     config: LLMConfig,
     *,
@@ -192,8 +235,11 @@ def create_single_llm_provider(
     sleep_fn: Callable[[float], None] | None = None,
     urlopen_fn: Callable[..., Any] | None = None,
     enforce_policy: bool = True,
+    catalog: ModelCatalogResult | None = None,
+    catalog_entry: DiscoveredModel | None = None,
+    catalog_cache: dict[tuple[str, str, str], ModelCatalogResult | None] | None = None,
 ) -> LLMProvider:
-    """Instantiate a single concrete LLM provider from `LLMConfig`."""
+    """Instantiate a single concrete LLM provider enforcing isolated auth, catalog pricing, and bounds."""
     shared_budget = budget or LLMBudgetTracker(
         max_requests=config.max_requests,
         max_total_tokens=config.max_total_tokens,
@@ -215,6 +261,7 @@ def create_single_llm_provider(
             max_retries=config.max_retries,
             retry_backoff_seconds=config.retry_backoff_seconds,
             default_max_output_tokens=config.max_output_tokens,
+            context_window_limit=config.context_window_limit,
             budget=shared_budget,
             sleep_fn=sleep_fn,
         )
@@ -230,9 +277,58 @@ def create_single_llm_provider(
             hint="Pass --model or configure a model in the active LLM profile.",
         )
 
+    auth_mode = config.resolved_auth_mode
+    api_key, _matched_var = resolve_api_key(config, env=env, env_file=env_file)
+    candidates = resolve_candidate_env_vars(config)
+    if auth_mode != "none" and not api_key:
+        if candidates:
+            expected = ", ".join(candidates)
+            msg = f"Missing API key for LLM provider '{config.provider}'. Expected one of: {expected}."
+            hint = (
+                f"Set {candidates[0]} in your environment or .env file and retry. "
+                "Credentials are isolated per provider and never shared across providers."
+            )
+        else:
+            msg = (
+                f"Provider '{config.provider}' has no configured provider-specific credential "
+                "environment variable (--api-key-env / CTF_LLM_API_KEY_ENV_VAR)."
+            )
+            hint = (
+                "Specify an explicit provider-specific environment variable via --api-key-env "
+                "or CTF_LLM_API_KEY_ENV_VAR; generic keys are never reused automatically."
+            )
+        raise LLMProviderError(
+            msg,
+            provider=config.provider,
+            category="authentication_error",
+            retryable=False,
+            details={"provider": config.provider, "checked_env_vars": list(candidates)},
+            hint=hint,
+        )
+
     is_local = _is_local_config(config, effective_base_url)
     cost_policy = config.resolved_cost_policy
     if enforce_policy:
+        resolved_entry = catalog_entry or (catalog.find_model(effective_model) if catalog else None)
+        if (
+            resolved_entry is None
+            and not is_local
+            and cost_policy == "free-only"
+            and not config.allow_paid_consent
+        ):
+            cache = catalog_cache if catalog_cache is not None else {}
+            resolved_entry = _resolve_catalog_entry_cached(
+                provider_id=config.provider,
+                protocol=protocol,
+                base_url=effective_base_url,
+                api_key=api_key,
+                auth_mode=auth_mode,
+                custom_headers=config.custom_headers,
+                timeout_seconds=config.timeout_seconds,
+                model=effective_model,
+                urlopen_fn=urlopen_fn,
+                catalog_cache=cache,
+            )
         enforce_cost_policy(
             provider_id=config.provider,
             model=effective_model,
@@ -240,23 +336,7 @@ def create_single_llm_provider(
             profile_cost_policy=cost_policy,
             enforced_policy=cost_policy,
             allow_paid_consent=config.allow_paid_consent,
-        )
-
-    auth_mode = config.resolved_auth_mode
-    api_key, _matched_var = resolve_api_key(config, env=env, env_file=env_file)
-    candidates = resolve_candidate_env_vars(config)
-    if auth_mode != "none" and not api_key:
-        expected = ", ".join(candidates) if candidates else "provider API key env var"
-        raise LLMProviderError(
-            f"Missing API key for LLM provider '{config.provider}'. Expected one of: {expected}.",
-            provider=config.provider,
-            category="authentication_error",
-            retryable=False,
-            details={"provider": config.provider, "checked_env_vars": list(candidates)},
-            hint=(
-                f"Set {candidates[0] if candidates else 'the provider key'} in your environment or .env file and retry. "
-                "The factory will never silently substitute a mock provider or use another provider's key."
-            ),
+            catalog_entry=resolved_entry,
         )
 
     if protocol == "openai_compatible":
@@ -269,6 +349,7 @@ def create_single_llm_provider(
             retry_backoff_seconds=config.retry_backoff_seconds,
             default_temperature=config.temperature,
             default_max_output_tokens=config.max_output_tokens,
+            context_window_limit=config.context_window_limit,
             transport=config.transport,
             budget=shared_budget,
             sleep_fn=sleep_fn,
@@ -294,6 +375,7 @@ def create_single_llm_provider(
             retry_backoff_seconds=config.retry_backoff_seconds,
             default_temperature=config.temperature,
             default_max_output_tokens=config.max_output_tokens,
+            context_window_limit=config.context_window_limit,
             transport=config.transport,
             budget=shared_budget,
             sleep_fn=sleep_fn,
@@ -315,6 +397,49 @@ def create_single_llm_provider(
     )
 
 
+def _assert_distinct_provider_credentials(
+    configs: list[LLMConfig],
+    *,
+    env: Mapping[str, str] | None,
+    env_file: Path | None,
+) -> None:
+    """Reject distinct providers that resolve to the same API credential or env var."""
+    seen_env_vars: dict[str, str] = {}
+    seen_secrets: dict[str, str] = {}
+    for cfg in configs:
+        if cfg.resolved_auth_mode == "none" or cfg.resolved_protocol == "mock":
+            continue
+        api_key, matched_var = resolve_api_key(cfg, env=env, env_file=env_file)
+        if matched_var:
+            prev_pid = seen_env_vars.get(matched_var)
+            if prev_pid is not None and prev_pid != cfg.provider:
+                raise LLMProviderError(
+                    (
+                        f"Credential isolation violation: providers '{prev_pid}' and '{cfg.provider}' "
+                        f"must not share environment variable '{matched_var}'."
+                    ),
+                    provider=cfg.provider,
+                    category="configuration_error",
+                    retryable=False,
+                    hint="Assign distinct provider-specific API key environment variables to each provider profile.",
+                )
+            seen_env_vars[matched_var] = cfg.provider
+        if api_key:
+            prev_secret_pid = seen_secrets.get(api_key)
+            if prev_secret_pid is not None and prev_secret_pid != cfg.provider:
+                raise LLMProviderError(
+                    (
+                        f"Credential isolation violation: providers '{prev_secret_pid}' and '{cfg.provider}' "
+                        "resolved identical API credentials."
+                    ),
+                    provider=cfg.provider,
+                    category="configuration_error",
+                    retryable=False,
+                    hint="Use separate provider-specific credentials for distinct providers.",
+                )
+            seen_secrets[api_key] = cfg.provider
+
+
 def create_llm_provider(
     config: LLMConfig,
     *,
@@ -325,12 +450,14 @@ def create_llm_provider(
     mock_responses: dict[str, Any] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     urlopen_fn: Callable[..., Any] | None = None,
+    catalog: ModelCatalogResult | None = None,
 ) -> LLMProvider:
     """Instantiate primary LLM provider plus optional explicit shared-budget fallback chain."""
     shared_budget = budget or LLMBudgetTracker(
         max_requests=config.max_requests,
         max_total_tokens=config.max_total_tokens,
     )
+    catalog_cache: dict[tuple[str, str, str], ModelCatalogResult | None] = {}
     primary = create_single_llm_provider(
         config,
         env=env,
@@ -341,6 +468,8 @@ def create_llm_provider(
         sleep_fn=sleep_fn,
         urlopen_fn=urlopen_fn,
         enforce_policy=True,
+        catalog=catalog,
+        catalog_cache=catalog_cache,
     )
 
     if (
@@ -362,14 +491,23 @@ def create_llm_provider(
     if not fallback_profiles:
         return primary
 
-    providers: list[LLMProvider] = [primary]
-    for fb_profile in fallback_profiles:
-        fb_cfg = llm_config_from_profile(
+    fb_configs: list[LLMConfig] = [
+        llm_config_from_profile(
             fb_profile,
             profiles_path=config.profiles_path,
             state_path=config.state_path,
             allow_paid_consent=config.allow_paid_consent,
         )
+        for fb_profile in fallback_profiles
+    ]
+    _assert_distinct_provider_credentials(
+        [config, *fb_configs],
+        env=env,
+        env_file=env_file,
+    )
+
+    providers: list[LLMProvider] = [primary]
+    for fb_cfg in fb_configs:
         fb_provider = create_single_llm_provider(
             fb_cfg,
             env=env,
@@ -379,16 +517,32 @@ def create_llm_provider(
             sleep_fn=sleep_fn,
             urlopen_fn=urlopen_fn,
             enforce_policy=False,
+            catalog_cache=catalog_cache,
         )
         providers.append(fb_provider)
 
     if len(providers) == 1:
         return primary
 
+    def _verify_fallback_pricing(candidate: LLMProvider) -> DiscoveredModel | None:
+        return _resolve_catalog_entry_cached(
+            provider_id=candidate.provider_id,
+            protocol=candidate.protocol or "openai_compatible",
+            base_url=getattr(candidate, "api_base_url", None),
+            api_key=getattr(candidate, "_api_key", None),
+            auth_mode=getattr(candidate, "auth_mode", "bearer_env"),
+            custom_headers=getattr(candidate, "custom_headers", {}),
+            timeout_seconds=candidate.timeout_seconds,
+            model=candidate.default_model,
+            urlopen_fn=getattr(candidate, "_urlopen_fn", None) or urlopen_fn,
+            catalog_cache=catalog_cache,
+        )
+
     return FallbackLLMProvider(
         providers,
         budget=shared_budget,
         enforced_policy=config.resolved_cost_policy,
         allow_paid_consent=config.allow_paid_consent,
+        pricing_verifier=_verify_fallback_pricing,
     )
 

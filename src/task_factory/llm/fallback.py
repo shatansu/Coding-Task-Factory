@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
+import inspect
 from typing import Any
 
 from task_factory.errors import LLMProviderError
 from task_factory.llm.base import LLMProvider, RawTransportResponse
+from task_factory.llm.model_catalog import DiscoveredModel
 from task_factory.llm.models import LLMBudgetTracker, LLMRequest, LLMResponse
 from task_factory.llm.policy import enforce_cost_policy
 from task_factory.llm.presets import CostPolicy, is_local_hostname
@@ -33,7 +36,15 @@ _FAILOVER_ELIGIBLE_CATEGORIES: frozenset[str] = frozenset(
 
 def is_failover_eligible(error: LLMProviderError) -> bool:
     """Return True only for availability or rate-limit failures eligible for explicit fallback."""
-    if error.category in ("budget_exceeded", "cost_policy_blocked", "configuration_error"):
+    if error.category in (
+        "budget_exceeded",
+        "cost_policy_blocked",
+        "configuration_error",
+        "context_window_exceeded",
+        "unsupported_parameter",
+        "redirect_blocked",
+        "authentication_error",
+    ):
         return False
     if error.category in _FAILOVER_ELIGIBLE_CATEGORIES:
         return True
@@ -67,6 +78,7 @@ class FallbackLLMProvider(LLMProvider):
         budget: LLMBudgetTracker | None = None,
         enforced_policy: CostPolicy | None = None,
         allow_paid_consent: bool = False,
+        pricing_verifier: Callable[[LLMProvider], DiscoveredModel | None] | None = None,
     ) -> None:
         if not providers:
             raise ValueError("FallbackLLMProvider requires at least one primary provider.")
@@ -82,6 +94,7 @@ class FallbackLLMProvider(LLMProvider):
             retry_backoff_seconds=primary.retry_backoff_seconds,
             default_temperature=primary.default_temperature,
             default_max_output_tokens=primary.default_max_output_tokens,
+            context_window_limit=primary.context_window_limit,
             budget=shared_budget,
             provider_id=primary.provider_id,
             protocol=primary.protocol,
@@ -96,6 +109,7 @@ class FallbackLLMProvider(LLMProvider):
             else (primary.cost_policy if primary.cost_policy in ("free-only", "local") else None)  # type: ignore[assignment]
         )
         self.allow_paid_consent = allow_paid_consent
+        self._pricing_verifier = pricing_verifier
 
     def _invoke_transport(
         self,
@@ -106,118 +120,182 @@ class FallbackLLMProvider(LLMProvider):
     ) -> RawTransportResponse:
         raise AssertionError("FallbackLLMProvider overrides generate() directly.")
 
-    def generate(self, request: LLMRequest) -> LLMResponse:
+    def _invoke_candidate_generate(
+        self,
+        candidate: LLMProvider,
+        request: LLMRequest,
+    ) -> LLMResponse:
+        sig = inspect.signature(candidate.generate)
+        if "_record_logical_request" in sig.parameters:
+            return candidate.generate(request, _record_logical_request=False)
+        return candidate.generate(request)
+
+    def generate(
+        self,
+        request: LLMRequest,
+        *,
+        _record_logical_request: bool = True,
+    ) -> LLMResponse:
         tried: list[str] = []
         skipped: list[dict[str, str]] = []
         last_error: LLMProviderError | None = None
+        last_context_error: LLMProviderError | None = None
 
-        for idx, candidate in enumerate(self.providers):
-            label = (
-                f"{candidate.profile_name or candidate.provider_id}:"
-                f"{candidate.default_model}"
-            )
-            if idx > 0:
-                if self.enforced_policy in ("free-only", "local"):
-                    cand_policy: CostPolicy = (
-                        candidate.cost_policy  # type: ignore[assignment]
-                        if candidate.cost_policy in ("free-only", "local", "paid-allowed", "unknown")
-                        else "unknown"
-                    )
-                    try:
-                        enforce_cost_policy(
-                            provider_id=candidate.provider_id,
-                            model=candidate.default_model,
-                            is_local_endpoint=_is_provider_local(candidate),
-                            profile_cost_policy=cand_policy,
-                            enforced_policy=self.enforced_policy,
-                            allow_paid_consent=self.allow_paid_consent,
-                            is_fallback=True,
+        try:
+            for idx, candidate in enumerate(self.providers):
+                label = (
+                    f"{candidate.profile_name or candidate.provider_id}:"
+                    f"{candidate.default_model}"
+                )
+                attempt_request = request if idx == 0 else replace(request, model=None)
+
+                if idx > 0:
+                    if self.enforced_policy in ("free-only", "local"):
+                        cand_local = _is_provider_local(candidate)
+                        cand_policy: CostPolicy = (
+                            candidate.cost_policy  # type: ignore[assignment]
+                            if candidate.cost_policy in ("free-only", "local", "paid-allowed", "unknown")
+                            else "unknown"
                         )
-                    except LLMProviderError as policy_exc:
-                        skipped.append({"target": label, "reason": policy_exc.message})
+                        catalog_entry: DiscoveredModel | None = None
+                        # Avoid querying remote endpoints at all when static profile already forbids fallback.
+                        needs_catalog_verification = (
+                            self.enforced_policy == "free-only"
+                            and not cand_local
+                            and cand_policy != "paid-allowed"
+                            and self._pricing_verifier is not None
+                        )
+                        if needs_catalog_verification:
+                            assert self._pricing_verifier is not None
+                            catalog_entry = self._pricing_verifier(candidate)
+                        try:
+                            enforce_cost_policy(
+                                provider_id=candidate.provider_id,
+                                model=candidate.default_model,
+                                is_local_endpoint=cand_local,
+                                profile_cost_policy=cand_policy,
+                                enforced_policy=self.enforced_policy,
+                                allow_paid_consent=self.allow_paid_consent,
+                                catalog_entry=catalog_entry,
+                                is_fallback=True,
+                            )
+                        except LLMProviderError as policy_exc:
+                            skipped.append({"target": label, "reason": policy_exc.message})
+                            log_event(
+                                LOGGER,
+                                30,
+                                "llm.fallback.blocked_by_cost_policy",
+                                "Skipped fallback target to prevent silent paid/unverified/non-local switch.",
+                                target=label,
+                                enforced_policy=self.enforced_policy,
+                            )
+                            continue
+
+                    # Enforce candidate context window BEFORE budget checks or transport.
+                    try:
+                        candidate.check_context_window(attempt_request)
+                    except LLMProviderError as ctx_exc:
+                        last_context_error = ctx_exc
+                        skipped.append({"target": label, "reason": ctx_exc.message})
                         log_event(
                             LOGGER,
-                            30,
-                            "llm.fallback.blocked_by_cost_policy",
-                            "Skipped fallback target to prevent silent paid/non-local switch.",
+                            40,
+                            "llm.fallback.context_window_exceeded",
+                            "Skipped fallback target because request exceeds its context_window_limit.",
                             target=label,
-                            enforced_policy=self.enforced_policy,
+                            context_window_limit=candidate.context_window_limit,
                         )
                         continue
 
-                # Ensure shared budget is still available before switching providers.
-                self.budget.check_before_request(
-                    provider=candidate.provider_id,
-                    purpose=request.purpose,
-                    estimated_input_tokens=request.estimated_input_tokens(),
-                    reserved_output_tokens=(
-                        request.max_output_tokens
-                        if request.max_output_tokens is not None
-                        else candidate.default_max_output_tokens
+                    # Ensure shared budget is still available before switching providers.
+                    self.budget.check_before_request(
+                        provider=candidate.provider_id,
+                        purpose=request.purpose,
+                        estimated_input_tokens=attempt_request.estimated_input_tokens(),
+                        reserved_output_tokens=(
+                            attempt_request.max_output_tokens
+                            if attempt_request.max_output_tokens is not None
+                            else candidate.default_max_output_tokens
+                        ),
+                    )
+
+                tried.append(label)
+                try:
+                    response = self._invoke_candidate_generate(candidate, attempt_request)
+                    return replace(
+                        response,
+                        fallback_used=(idx > 0),
+                        fallback_chain_tried=tuple(tried),
+                    )
+                except LLMProviderError as exc:
+                    last_error = exc
+                    if not is_failover_eligible(exc) or idx >= len(self.providers) - 1:
+                        if skipped:
+                            raise LLMProviderError(
+                                exc.message
+                                + f" (Fallback targets skipped: {len(skipped)}.)",
+                                provider=exc.provider,
+                                category=exc.category,
+                                status_code=exc.status_code,
+                                retryable=False,
+                                details={
+                                    **(exc.details or {}),
+                                    "fallback_chain_tried": tried,
+                                    "fallback_skipped": skipped,
+                                },
+                                hint=exc.hint,
+                            ) from exc
+                        raise
+                    log_event(
+                        LOGGER,
+                        30,
+                        "llm.fallback.switching",
+                        "Primary/previous provider hit eligible availability/rate-limit failure; failing over.",
+                        failed_target=label,
+                        category=exc.category,
+                        status_code=exc.status_code,
+                    )
+
+            if last_context_error is not None:
+                raise LLMProviderError(
+                    last_context_error.message,
+                    provider=last_context_error.provider,
+                    category="context_window_exceeded",
+                    retryable=False,
+                    details={
+                        **(last_context_error.details or {}),
+                        "fallback_chain_tried": tried,
+                        "fallback_skipped": skipped,
+                    },
+                    hint=last_context_error.hint,
+                ) from (last_error or last_context_error)
+
+            if last_error is not None:
+                raise LLMProviderError(
+                    last_error.message
+                    + (
+                        f" All remaining fallback targets were blocked ({skipped[0]['reason']})."
+                        if skipped
+                        else ""
                     ),
-                )
+                    provider=last_error.provider,
+                    category=last_error.category,
+                    status_code=last_error.status_code,
+                    retryable=False,
+                    details={
+                        **(last_error.details or {}),
+                        "fallback_chain_tried": tried,
+                        "fallback_skipped": skipped,
+                    },
+                    hint=last_error.hint,
+                ) from last_error
 
-            tried.append(label)
-            attempt_request = request if idx == 0 else replace(request, model=None)
-            try:
-                response = candidate.generate(attempt_request)
-                return replace(
-                    response,
-                    fallback_used=(idx > 0),
-                    fallback_chain_tried=tuple(tried),
-                )
-            except LLMProviderError as exc:
-                last_error = exc
-                if not is_failover_eligible(exc) or idx >= len(self.providers) - 1:
-                    if skipped:
-                        raise LLMProviderError(
-                            exc.message
-                            + f" (Fallback targets skipped by cost policy: {len(skipped)}.)",
-                            provider=exc.provider,
-                            category=exc.category,
-                            status_code=exc.status_code,
-                            retryable=False,
-                            details={
-                                **(exc.details or {}),
-                                "fallback_chain_tried": tried,
-                                "fallback_skipped": skipped,
-                            },
-                            hint=exc.hint,
-                        ) from exc
-                    raise
-                log_event(
-                    LOGGER,
-                    30,
-                    "llm.fallback.switching",
-                    "Primary/previous provider hit eligible availability/rate-limit failure; failing over.",
-                    failed_target=label,
-                    category=exc.category,
-                    status_code=exc.status_code,
-                )
-
-        if last_error is not None:
             raise LLMProviderError(
-                last_error.message
-                + (
-                    f" All remaining fallback targets were blocked ({skipped[0]['reason']})."
-                    if skipped
-                    else ""
-                ),
-                provider=last_error.provider,
-                category=last_error.category,
-                status_code=last_error.status_code,
+                "No eligible LLM providers succeeded.",
+                provider=self.provider_id,
+                category="provider_error",
                 retryable=False,
-                details={
-                    **(last_error.details or {}),
-                    "fallback_chain_tried": tried,
-                    "fallback_skipped": skipped,
-                },
-                hint=last_error.hint,
-            ) from last_error
-
-        raise LLMProviderError(
-            "No eligible LLM providers succeeded.",
-            provider=self.provider_id,
-            category="provider_error",
-            retryable=False,
-        )
+            )
+        finally:
+            if _record_logical_request:
+                self.budget.finish_logical_request(purpose=request.purpose)

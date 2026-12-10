@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any, TextIO
 
@@ -301,13 +302,16 @@ def _interactive_build_profile(
         input_fn=input_fn,
         required=True,
     )
+    fallback_custom_env = (
+        re.sub(r"[^A-Za-z0-9]+", "_", provider_id).strip("_").upper() or "CUSTOM"
+    ) + "_API_KEY"
     default_env = (
         args.api_key_env
         if args.api_key_env is not None
         else (
             ""
             if auth_mode == "none"
-            else (preset.default_api_key_env_vars[0] if preset and preset.default_api_key_env_vars else "CTF_LLM_API_KEY")
+            else (preset.default_api_key_env_vars[0] if preset and preset.default_api_key_env_vars else fallback_custom_env)
         )
     )
     api_key_env = (
@@ -539,7 +543,12 @@ def handle_llm_command(
                     if auth_mode == "none"
                     else _prompt_with_default(
                         "API key env var NAME",
-                        default=existing.api_key_env or "CTF_LLM_API_KEY",
+                        default=existing.api_key_env
+                        or (
+                            re.sub(r"[^A-Za-z0-9]+", "_", provider_id).strip("_").upper()
+                            or "CUSTOM"
+                        )
+                        + "_API_KEY",
                         out=prompt_out,
                         input_fn=reader,
                     )
@@ -678,7 +687,10 @@ def handle_llm_command(
                 profiles_path=getattr(args, "profiles_path", None) or effective_cfg.profiles_path,
                 state_path=getattr(args, "state_path", None) or effective_cfg.state_path,
             )
-        info = inspect_llm_configuration(effective_cfg, env_file=args.env_file)
+        info = inspect_llm_configuration(
+            effective_cfg,
+            env_file=args.env_file or config.env_file,
+        )
         profiles = registry.list_profiles()
         state = registry.load_state()
         if json_mode:
@@ -757,7 +769,7 @@ def handle_llm_command(
                     None if args.provider and args.provider != config.llm.provider else config.llm.auth_mode
                 ),
             )
-        api_key, _ = resolve_api_key(eff_cfg, env_file=args.env_file)
+        api_key, _ = resolve_api_key(eff_cfg, env_file=args.env_file or config.env_file)
         catalog = list_provider_models(
             provider_id=eff_cfg.provider,
             protocol=eff_cfg.resolved_protocol,
@@ -815,10 +827,11 @@ def handle_llm_command(
             max_requests=max(4, min(6, eff_cfg.max_requests)),
             max_total_tokens=max(512, min(8192, eff_cfg.max_total_tokens)),
         )
-        api_key, _ = resolve_api_key(eff_cfg, env_file=args.env_file)
+        effective_env_file = args.env_file or config.env_file
+        api_key, _ = resolve_api_key(eff_cfg, env_file=effective_env_file)
         provider = create_single_llm_provider(
             eff_cfg,
-            env_file=args.env_file,
+            env_file=effective_env_file,
             budget=budget,
             allow_mock=False,
             urlopen_fn=urlopen_fn,

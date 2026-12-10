@@ -307,11 +307,13 @@ This generates under `artifacts/discovery/`:
 #### Connecting Live Providers Safely
 
 1. **Security & Cost Safeguards**:
-   - API keys are read strictly from environment variables / `.env` and **never** written to `config/llm_profiles.toml`, logs, or URL query strings.
-   - Each provider reads only its own candidate env vars (e.g., `OPENROUTER_API_KEY` is never sent to Hugging Face or OpenAI).
-   - Remote endpoints must use `https://`; `http://` is rejected for non-loopback hosts. HTTP redirects are blocked on API calls to prevent header leakage.
-   - Open-source model names and Hugging Face catalog listings do **not** guarantee free hosted inference; under `cost_policy = "free-only"`, paid or unknown-price models require `--allow-paid-consent`, and fallback never switches silently to paid profiles.
-   - Passing `llm test` validates connectivity, authentication, and basic JSON formatting only — it does **not** verify benchmark-generation capability. Token budgets limit token usage, not exact monetary charges.
+   - API keys are read strictly from environment variables / `.env` (including `--env-file`) and passed cleanly through to `discover`, `llm status`, `llm models`, and `llm test`; keys are **never** written to `config/llm_profiles.toml`, logs, or URL query strings.
+   - Each provider reads only its own provider-specific env vars (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `HF_TOKEN`, `GROQ_API_KEY`, `GEMINI_API_KEY`, etc.), with **no** automatic generic key reuse across providers and validation rejecting duplicate keys across distinct providers in fallback chains. Custom endpoints must configure an explicit `--api-key-env` / `CTF_LLM_API_KEY_ENV_VAR` (or `auth_mode="none"` for loopback servers).
+   - Remote endpoints must use `https://`; `http://` is rejected for non-loopback hosts. HTTP redirects (30x) are blocked across **both** stdlib HTTPS (`NoAuthRedirectHandler`) and optional SDK transports (`follow_redirects=False`) to protect credentials on custom and preset endpoints.
+   - Maximum output token limits are **always** sent (`max_tokens` or `max_completion_tokens` on OpenAI-compatible; `maxOutputTokens` on Gemini); incompatible models that reject bounded output limits are rejected cleanly.
+   - Configured `context_window_limit` (`estimated_input_tokens + max_output_tokens <= context_window_limit`) is verified before every request, retry (including after prompt-JSON expansion), and fallback attempt.
+   - At execution time under `cost_policy = "free-only"`, remote providers verify reliable `/models` catalog pricing metadata; paid or unverified models (even with `:free` suffixes) require explicit `--allow-paid-consent`, and fallback chains never silently switch to paid or unverified targets.
+   - Shared `LLMBudgetTracker` ceilings govern initial attempts, transient retries, parameter adaptation retries, and fallback chains together without exceeding request or token caps. Passing `llm test` validates connectivity, authentication, and basic JSON formatting only — not coding benchmark capability. Token budgets cap token consumption, not exact monetary charges.
 
 2. **Google Gemini (`gemini`)**:
    ```bash

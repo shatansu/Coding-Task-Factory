@@ -128,6 +128,7 @@ def run_discovery_pipeline(
     output_dir_override: Path | None = None,
     allow_mock: bool = False,
     allow_dirty: bool = False,
+    env_file: Path | None = None,
     runner: CommandRunner | None = None,
 ) -> DiscoveryExecutionReport:
     """Execute Phase 3 feature discovery against a verified base-commit isolate."""
@@ -159,7 +160,12 @@ def run_discovery_pipeline(
         allow_partial_profile=config.discovery.allow_partial_profile,
     )
 
-    provider = llm_provider or create_llm_provider(config.llm, allow_mock=allow_mock)
+    effective_env_file = env_file or config.env_file
+    provider = llm_provider or create_llm_provider(
+        config.llm,
+        env_file=effective_env_file,
+        allow_mock=allow_mock,
+    )
     upstream_summary = build_upstream_summary(config.discovery)
 
     log_event(

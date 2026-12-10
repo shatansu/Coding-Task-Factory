@@ -248,7 +248,11 @@ class LLMProfile:
         )
         candidate_env = self.api_key_env
         if (candidate_env is None or not candidate_env.strip()) and resolved_auth != "none":
-            candidate_env = default_env or "CTF_LLM_API_KEY"
+            if default_env is not None:
+                candidate_env = default_env
+            else:
+                slug = re.sub(r"[^A-Za-z0-9]+", "_", normalized_provider).strip("_").upper() or "CUSTOM"
+                candidate_env = f"{slug}_API_KEY"
         validated_env = validate_api_key_env_name(candidate_env, auth_mode=resolved_auth)
         object.__setattr__(self, "api_key_env", validated_env)
 

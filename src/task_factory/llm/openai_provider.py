@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import inspect
 import json
 import socket
 from typing import Any, Literal
@@ -67,6 +68,7 @@ class OpenAIProvider(LLMProvider):
         auth_mode: AuthMode = "bearer_env",
         custom_headers: dict[str, str] | None = None,
         structured_output_mode: StructuredOutputMode = "auto",
+        context_window_limit: int | None = None,
         allow_local_http: bool = True,
     ) -> None:
         resolved_pid = provider_id.strip().lower() or "openai"
@@ -90,6 +92,7 @@ class OpenAIProvider(LLMProvider):
             retry_backoff_seconds=retry_backoff_seconds,
             default_temperature=default_temperature,
             default_max_output_tokens=default_max_output_tokens,
+            context_window_limit=context_window_limit,
             budget=budget,
             sleep_fn=sleep_fn,
             provider_id=resolved_pid,
@@ -106,7 +109,13 @@ class OpenAIProvider(LLMProvider):
         self._urlopen_fn = urlopen_fn or _default_urlopen
 
     def _secrets(self) -> tuple[str, ...]:
-        return (self._api_key,) if self._api_key else ()
+        secrets: list[str] = []
+        if self._api_key:
+            secrets.append(self._api_key)
+        for hdr_val in self.custom_headers.values():
+            if hdr_val and len(hdr_val) >= 6:
+                secrets.append(hdr_val)
+        return tuple(secrets)
 
     def __repr__(self) -> str:
         return (
@@ -171,6 +180,35 @@ class OpenAIProvider(LLMProvider):
                 hint="Install optional dependencies (`pip install -e .[llm]`) or use transport='auto'/'http'.",
             ) from exc
 
+        sdk_http_client: Any = None
+        try:
+            import httpx  # type: ignore[import-not-found]
+        except ImportError:
+            httpx = None  # type: ignore[assignment]
+
+        if self.auth_mode == "none" and httpx is None:
+            raise LLMProviderError(
+                "OpenAI SDK transport requires httpx request hooks when auth_mode='none' to avoid sending placeholder Bearer tokens.",
+                provider=self.provider_id,
+                category="configuration_error",
+                retryable=False,
+                hint="Use transport='http' or 'auto' for keyless local servers.",
+            )
+
+        if httpx is not None:
+            hooks: dict[str, list[Callable[..., Any]]] = {}
+            if self.auth_mode == "none":
+                def _strip_auth(req: Any) -> None:
+                    req.headers.pop("authorization", None)
+                    req.headers.pop("Authorization", None)
+
+                hooks["request"] = [_strip_auth]
+            sdk_http_client = httpx.Client(
+                follow_redirects=False,
+                timeout=float(self.timeout_seconds),
+                **(({"event_hooks": hooks}) if hooks else {}),
+            )
+
         client_kwargs: dict[str, Any] = {
             "api_key": self._api_key or "not-required",
             "timeout": float(self.timeout_seconds),
@@ -180,26 +218,40 @@ class OpenAIProvider(LLMProvider):
             client_kwargs["base_url"] = self.api_base_url
         if self.custom_headers:
             client_kwargs["default_headers"] = dict(self.custom_headers)
-
-        client = openai.OpenAI(**client_kwargs)
-        create_kwargs: dict[str, Any] = {
-            "model": model,
-            "messages": [msg.to_dict() for msg in request.messages],
-        }
-        if not overrides.omit_temperature:
-            create_kwargs["temperature"] = temperature
-        if request.max_output_tokens is not None:
-            if overrides.token_limit_mode == "max_tokens":
-                create_kwargs["max_tokens"] = request.max_output_tokens
-            elif overrides.token_limit_mode == "max_completion_tokens":
-                create_kwargs["max_completion_tokens"] = request.max_output_tokens
-        if request.response_format == "json" and overrides.send_response_format:
-            create_kwargs["response_format"] = {"type": "json_object"}
+        if sdk_http_client is not None:
+            sig = inspect.signature(openai.OpenAI)
+            accepts_http_client = "http_client" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if accepts_http_client:
+                client_kwargs["http_client"] = sdk_http_client
 
         try:
-            completion = client.chat.completions.create(**create_kwargs)
-        except Exception as exc:
-            raise self._map_sdk_exception(openai, exc) from exc
+            client = openai.OpenAI(**client_kwargs)
+            effective_max_tokens = request.max_output_tokens or self.default_max_output_tokens
+            create_kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": [msg.to_dict() for msg in request.messages],
+            }
+            if not overrides.omit_temperature:
+                create_kwargs["temperature"] = temperature
+            if overrides.token_limit_mode == "max_completion_tokens":
+                create_kwargs["max_completion_tokens"] = effective_max_tokens
+            else:
+                create_kwargs["max_tokens"] = effective_max_tokens
+            if request.response_format == "json" and overrides.send_response_format:
+                create_kwargs["response_format"] = {"type": "json_object"}
+
+            try:
+                completion = client.chat.completions.create(**create_kwargs)
+            except Exception as exc:
+                raise self._map_sdk_exception(openai, exc) from exc
+        finally:
+            if sdk_http_client is not None and hasattr(sdk_http_client, "close"):
+                try:
+                    sdk_http_client.close()
+                except Exception:
+                    pass
 
         choices = getattr(completion, "choices", None) or []
         if not choices:
@@ -282,6 +334,14 @@ class OpenAIProvider(LLMProvider):
         status_cls = getattr(openai_mod, "APIStatusError", None)
         if isinstance(status_cls, type) and isinstance(exc, status_cls):
             status_code = getattr(exc, "status_code", None)
+            if status_code in (301, 302, 303, 307, 308):
+                return LLMProviderError(
+                    f"{self.provider_id} HTTP redirect ({status_code}) blocked across SDK transport to protect credentials.",
+                    provider=self.provider_id,
+                    category="redirect_blocked",
+                    status_code=status_code,
+                    retryable=False,
+                )
             unsupported = detect_unsupported_parameter(status_code=status_code, message=safe_msg)
             if unsupported is not None:
                 return LLMProviderError(
@@ -318,17 +378,17 @@ class OpenAIProvider(LLMProvider):
     ) -> RawTransportResponse:
         overrides = param_overrides or TransportParamOverrides()
         url = _build_chat_completions_url(self.api_base_url)
+        effective_max_tokens = request.max_output_tokens or self.default_max_output_tokens
         body: dict[str, Any] = {
             "model": model,
             "messages": [msg.to_dict() for msg in request.messages],
         }
         if not overrides.omit_temperature:
             body["temperature"] = temperature
-        if request.max_output_tokens is not None:
-            if overrides.token_limit_mode == "max_tokens":
-                body["max_tokens"] = request.max_output_tokens
-            elif overrides.token_limit_mode == "max_completion_tokens":
-                body["max_completion_tokens"] = request.max_output_tokens
+        if overrides.token_limit_mode == "max_completion_tokens":
+            body["max_completion_tokens"] = effective_max_tokens
+        else:
+            body["max_tokens"] = effective_max_tokens
         if request.response_format == "json" and overrides.send_response_format:
             body["response_format"] = {"type": "json_object"}
 
@@ -367,6 +427,14 @@ class OpenAIProvider(LLMProvider):
                 exc.close()
             safe_msg = sanitize_secret_text(err_body, secrets=self._secrets())
             retry_after = _parse_retry_after(getattr(exc, "headers", None))
+            if exc.code in (301, 302, 303, 307, 308):
+                raise LLMProviderError(
+                    f"{self.provider_id} HTTP {exc.code} redirect blocked to protect credentials: {safe_msg}",
+                    provider=self.provider_id,
+                    category="redirect_blocked",
+                    status_code=exc.code,
+                    retryable=False,
+                ) from exc
             if exc.code in (401, 403):
                 raise LLMProviderError(
                     f"{self.provider_id} HTTP {exc.code} authentication failed: {safe_msg}",

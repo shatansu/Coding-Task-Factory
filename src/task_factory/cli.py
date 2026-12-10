@@ -547,7 +547,10 @@ def main(
                 allow_dirty=allow_dirty,
             )
             env_report = verify_environment(config, runner=runner)
-            llm_info = inspect_llm_configuration(config.llm, env_file=args.env_file)
+            llm_info = inspect_llm_configuration(
+                config.llm,
+                env_file=args.env_file or config.env_file,
+            )
             overall_ok = repo_report.ok and env_report.ok
             if json_mode:
                 payload = {
@@ -605,6 +608,7 @@ def main(
                 profile_path_override=getattr(args, "profile_path", None),
                 output_dir_override=getattr(args, "output_dir", None),
                 allow_dirty=allow_dirty,
+                env_file=args.env_file or config.env_file,
                 runner=runner,
             )
             _emit_discovery_report(discovery_report, json_mode=json_mode, out=out)

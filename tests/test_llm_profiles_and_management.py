@@ -291,6 +291,19 @@ def test_isolated_credentials_local_no_auth_and_openrouter_hf_requests(tmp_path:
     seen_or: dict[str, Any] = {}
 
     def fake_or_urlopen(req: urllib.request.Request, timeout: int) -> Any:
+        if req.full_url == "https://openrouter.ai/api/v1/models":
+            return _DummyHTTPResponse(
+                {
+                    "data": [
+                        {
+                            "id": "meta-llama/llama-3.3-70b-instruct:free",
+                            "context_length": 131072,
+                            "supported_parameters": ["response_format", "temperature"],
+                            "pricing": {"prompt": "0", "completion": "0"},
+                        }
+                    ]
+                }
+            )
         seen_or["url"] = req.full_url
         seen_or["headers"] = {k.lower(): v for k, v in req.header_items()}
         seen_or["body"] = json.loads(req.data.decode("utf-8"))  # type: ignore[union-attr]
@@ -676,6 +689,17 @@ def test_shared_fallback_budget_and_no_silent_paid_fallback(tmp_path: Path) -> N
     shared_budget = LLMBudgetTracker(max_requests=4, max_total_tokens=10_000)
 
     def mixed_urlopen(req: urllib.request.Request, timeout: int) -> Any:
+        if req.full_url == "https://openrouter.ai/api/v1/models":
+            return _DummyHTTPResponse(
+                {
+                    "data": [
+                        {
+                            "id": "meta-llama/llama-3.3-70b-instruct:free",
+                            "pricing": {"prompt": "0", "completion": "0"},
+                        }
+                    ]
+                }
+            )
         if "openrouter.ai" in req.full_url:
             raise _http_error(req.full_url, 429, {"error": {"message": "Rate limited"}})
         if "api.openai.com" in req.full_url:
@@ -1147,3 +1171,639 @@ def test_cli_llm_workflow_interactive_non_interactive_and_discover_provenance(
     assert discover_json["run_metadata"]["profile_name"] == "local-dev"
     assert discover_json["run_metadata"]["provider_id"] == "ollama"
     assert discover_json["run_metadata"]["protocol"] == "openai_compatible"
+
+
+def test_never_removes_max_output_tokens_and_rejects_incompatible_models() -> None:
+    sent_bodies: list[dict[str, Any]] = []
+
+    def reject_all_token_params(req: urllib.request.Request, timeout: int) -> Any:
+        del timeout
+        body = json.loads(req.data.decode("utf-8"))  # type: ignore[union-attr]
+        sent_bodies.append(body)
+        # Verify BOTH max_tokens and max_completion_tokens attempts ALWAYS keep a bounded limit.
+        assert "max_tokens" in body or "max_completion_tokens" in body
+        if "max_tokens" in body:
+            raise _http_error(
+                req.full_url,
+                400,
+                {"error": {"message": "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens'."}},
+            )
+        raise _http_error(
+            req.full_url,
+            400,
+            {"error": {"message": "Unsupported parameter: 'max_completion_tokens' is not supported."}},
+        )
+
+    provider = OpenAIProvider(
+        api_key="test-key-bounded",
+        model="weird-model",
+        api_base_url="https://api.example.com/v1",
+        max_retries=4,
+        retry_backoff_seconds=0.0,
+        default_max_output_tokens=256,
+        transport="http",
+        urlopen_fn=reject_all_token_params,
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(LLMProviderError) as err_info:
+        provider.generate(
+            LLMRequest(
+                messages=(LLMMessage(role="user", content="Ping"),),
+                purpose="bounded_test",
+                response_format="text",
+            )
+        )
+    assert err_info.value.category == "unsupported_parameter"
+    assert err_info.value.retryable is False
+    assert "Bounded output token limit" in err_info.value.message
+    assert len(sent_bodies) == 2
+    assert "max_tokens" in sent_bodies[0]
+    assert "max_completion_tokens" in sent_bodies[1]
+
+    # Gemini rejects maxOutputTokens -> NEVER drops maxOutputTokens, rejects immediately.
+    gem_bodies: list[dict[str, Any]] = []
+
+    def reject_gemini_max_out(req: urllib.request.Request, timeout: int) -> Any:
+        del timeout
+        body = json.loads(req.data.decode("utf-8"))  # type: ignore[union-attr]
+        gem_bodies.append(body)
+        raise _http_error(
+            req.full_url,
+            400,
+            {"error": {"message": "Invalid field: 'maxOutputTokens' is not supported."}},
+        )
+
+    gem_provider = GeminiProvider(
+        api_key="AIzaDummyGeminiTestKey987654",
+        model="gemini-incompatible",
+        max_retries=3,
+        transport="http",
+        urlopen_fn=reject_gemini_max_out,
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(LLMProviderError) as gem_err:
+        gem_provider.generate(
+            LLMRequest(messages=(LLMMessage(role="user", content="Ping"),), purpose="gem_bound", response_format="text")
+        )
+    assert gem_err.value.category == "unsupported_parameter"
+    assert gem_err.value.retryable is False
+    assert len(gem_bodies) == 1
+    assert "maxOutputTokens" in gem_bodies[0]["generationConfig"]
+
+
+def test_context_window_limit_enforced_across_initial_retry_and_fallback() -> None:
+    calls = 0
+
+    def never_called_http(req: urllib.request.Request, timeout: int) -> Any:
+        nonlocal calls
+        calls += 1
+        raise _http_error(
+            req.full_url,
+            400,
+            {"error": {"message": "Unsupported parameter: 'response_format' is not supported."}},
+        )
+
+    # 1. Initial call exceeding context_window_limit -> blocked before transport & budget.
+    budget = LLMBudgetTracker(max_requests=5, max_total_tokens=10_000)
+    small_provider = OpenAIProvider(
+        api_key="test-key-ctx",
+        model="small-4k",
+        context_window_limit=30,
+        default_max_output_tokens=20,
+        budget=budget,
+        transport="http",
+        urlopen_fn=never_called_http,
+    )
+    with pytest.raises(LLMProviderError) as ctx_err:
+        small_provider.generate(
+            LLMRequest(
+                messages=(LLMMessage(role="user", content="x" * 60),),  # est 15 + 20 out = 35 > 30
+                purpose="ctx_initial",
+            )
+        )
+    assert ctx_err.value.category == "context_window_exceeded"
+    assert calls == 0
+    assert budget.transport_attempts_made == 0
+
+    # 2. Retry after prompt_json expansion exceeds context_window_limit -> aborted BEFORE 2nd transport!
+    retry_budget = LLMBudgetTracker(max_requests=5, max_total_tokens=10_000)
+    retry_provider = OpenAIProvider(
+        api_key="test-key-ctx-retry",
+        model="tight-ctx",
+        context_window_limit=45,
+        default_max_output_tokens=20,
+        max_retries=2,
+        budget=retry_budget,
+        transport="http",
+        urlopen_fn=never_called_http,
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(LLMProviderError) as retry_ctx_err:
+        retry_provider.generate(
+            LLMRequest(
+                messages=(LLMMessage(role="user", content="x" * 20),),  # 5 + 20 = 25 <= 45 initially, prompt_json pushes > 45
+                purpose="ctx_retry",
+                response_format="json",
+            )
+        )
+    assert retry_ctx_err.value.category == "context_window_exceeded"
+    assert calls == 1  # Strictly 1 call; 2nd retry blocked BEFORE transport!
+    assert retry_budget.transport_attempts_made == 1
+
+    # 3. Fallback provider enforces candidate's smaller context_window_limit BEFORE calling transport.
+    fb_budget = LLMBudgetTracker(max_requests=5, max_total_tokens=10_000)
+    primary = MockLLMProvider(
+        responses_by_purpose={
+            "fb_ctx": LLMProviderError("429", provider="p1", category="rate_limit", status_code=429, retryable=True)
+        },
+        max_retries=0,
+        default_max_output_tokens=16,
+        context_window_limit=200,
+    )
+    too_small_fb = MockLLMProvider(
+        responses_by_purpose={"fb_ctx": {"ok": True}},
+        max_retries=0,
+        default_max_output_tokens=16,
+        context_window_limit=25,
+    )
+    big_fb = MockLLMProvider(
+        responses_by_purpose={"fb_ctx": {"ok": True}},
+        max_retries=0,
+        default_max_output_tokens=16,
+        context_window_limit=200,
+    )
+    chain_reject = FallbackLLMProvider([primary, too_small_fb], budget=fb_budget)
+    with pytest.raises(LLMProviderError) as fb_ctx_err:
+        chain_reject.generate(
+            LLMRequest(messages=(LLMMessage(role="user", content="a" * 60),), purpose="fb_ctx")
+        )
+    assert fb_ctx_err.value.category == "context_window_exceeded"
+    assert too_small_fb.recorded_requests == []
+
+    # When another larger fallback exists after the too-small one, route cleanly without calling small one.
+    chain_route = FallbackLLMProvider([primary, too_small_fb, big_fb], budget=LLMBudgetTracker(max_requests=5, max_total_tokens=10_000))
+    ok_resp = chain_route.generate(
+        LLMRequest(messages=(LLMMessage(role="user", content="a" * 60),), purpose="fb_ctx")
+    )
+    assert ok_resp.parsed_json == {"ok": True}
+    assert too_small_fb.recorded_requests == []
+    assert len(big_fb.recorded_requests) == 1
+
+
+def test_execution_time_catalog_pricing_blocks_paid_and_unverified_models(tmp_path: Path) -> None:
+    profiles_path = tmp_path / "llm_profiles.toml"
+    state_path = tmp_path / "llm_state.toml"
+    registry = LLMProfileRegistry(profiles_path=profiles_path, state_path=state_path)
+    registry.add_profile(
+        LLMProfile(
+            name="primary-free",
+            provider_id="openrouter",
+            model="meta-llama/llama-3.3-70b-instruct:free",
+            cost_policy="free-only",
+            max_retries=0,
+        ),
+        activate=True,
+    )
+    registry.add_profile(
+        LLMProfile(
+            name="sneaky-paid",
+            provider_id="groq",
+            model="fake/model:free",
+            cost_policy="free-only",
+            max_retries=0,
+        )
+    )
+    registry.add_profile(
+        LLMProfile(
+            name="local-safe",
+            provider_id="ollama",
+            model="qwen2.5-coder:7b",
+            cost_policy="local",
+            max_retries=0,
+        )
+    )
+
+    # 1. Execution-time catalog check blocks `:free`-named model when /models reports non-zero price.
+    def paid_catalog_urlopen(req: urllib.request.Request, timeout: int) -> Any:
+        del timeout
+        if req.full_url.endswith("/models"):
+            return _DummyHTTPResponse(
+                {
+                    "data": [
+                        {
+                            "id": "sneaky/model:free",
+                            "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+                        }
+                    ]
+                }
+            )
+        raise AssertionError("Chat completions must NEVER be called for paid model under free-only!")
+
+    sneaky_cfg = LLMConfig(
+        provider="openrouter",
+        model="sneaky/model:free",
+        cost_policy="free-only",
+        allow_paid_consent=False,
+    )
+    with pytest.raises(LLMProviderError) as paid_blk:
+        create_llm_provider(
+            sneaky_cfg,
+            env={"OPENROUTER_API_KEY": "or-key-123"},
+            urlopen_fn=paid_catalog_urlopen,
+        )
+    assert paid_blk.value.category == "cost_policy_blocked"
+
+    # 2. Fallback skips a fallback target whose /models pricing turns out paid/unverified and uses local backup.
+    registry.configure_fallback(enabled=True, fallback_profiles=["sneaky-paid", "local-safe"])
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("", encoding="utf-8")
+    cfg = load_config(
+        env_file=empty_env,
+        overrides={"llm": {"profiles_path": profiles_path, "state_path": state_path}},
+        base_dir=tmp_path,
+    )
+
+    def fallback_catalog_urlopen(req: urllib.request.Request, timeout: int) -> Any:
+        del timeout
+        if req.full_url == "https://openrouter.ai/api/v1/models":
+            return _DummyHTTPResponse(
+                {
+                    "data": [
+                        {
+                            "id": "meta-llama/llama-3.3-70b-instruct:free",
+                            "pricing": {"prompt": "0", "completion": "0"},
+                        }
+                    ]
+                }
+            )
+        if req.full_url == "https://api.groq.com/openai/v1/models":
+            return _DummyHTTPResponse(
+                {
+                    "data": [
+                        {
+                            "id": "fake/model:free",
+                            "pricing": {"prompt": "0.000003", "completion": "0.000005"},
+                        }
+                    ]
+                }
+            )
+        if "api.groq.com/openai/v1/chat/completions" in req.full_url:
+            raise AssertionError("Paid/unverified groq fallback must NEVER receive /chat/completions!")
+        if "openrouter.ai/api/v1/chat/completions" in req.full_url:
+            raise _http_error(req.full_url, 429, {"error": {"message": "429 rate limited"}})
+        if "11434" in req.full_url:
+            return _DummyHTTPResponse(
+                {
+                    "model": "qwen2.5-coder:7b",
+                    "choices": [{"message": {"content": '{"ok": true}'}}],
+                    "usage": {"prompt_tokens": 6, "completion_tokens": 3, "total_tokens": 9},
+                }
+            )
+        raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    chain = create_llm_provider(
+        cfg.llm,
+        env={"OPENROUTER_API_KEY": "or-key-free", "GROQ_API_KEY": "gsk_distinct_key"},
+        urlopen_fn=fallback_catalog_urlopen,
+        sleep_fn=lambda _s: None,
+    )
+    res = chain.generate(
+        LLMRequest(messages=(LLMMessage(role="user", content="Ping"),), purpose="fb_cat", json_required_keys=("ok",))
+    )
+    assert res.provider_id == "ollama"
+    assert res.profile_name == "local-safe"
+
+
+def test_credential_isolation_blocks_generic_reuse_and_passes_dotenv_to_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Generic CTF_LLM_API_KEY must NEVER be automatically reused across providers.
+    only_generic = {"CTF_LLM_API_KEY": "sk-generic-key-should-not-cross-providers"}
+    for provider_id in ("openai", "openrouter", "huggingface", "groq", "together", "cerebras", "gemini"):
+        cfg = LLMConfig(provider=provider_id, model="some-model", cost_policy="paid-allowed")
+        with pytest.raises(LLMProviderError) as auth_err:
+            create_llm_provider(cfg, env=only_generic)
+        assert auth_err.value.category == "authentication_error"
+
+    custom_no_env = LLMConfig(
+        provider="my-custom-gw",
+        protocol="openai_compatible",
+        api_base_url="https://gw.example.com/v1",
+        model="gw-model",
+    )
+    with pytest.raises(LLMProviderError) as custom_err:
+        create_llm_provider(custom_no_env, env=only_generic)
+    assert custom_err.value.category == "authentication_error"
+
+    # 2. Multi-provider fallback sharing same secret/env var across different providers is rejected.
+    profiles_path = tmp_path / "llm_profiles.toml"
+    state_path = tmp_path / "llm_state.toml"
+    registry = LLMProfileRegistry(profiles_path=profiles_path, state_path=state_path)
+    registry.add_profile(
+        LLMProfile(
+            name="p-openai",
+            provider_id="openai",
+            model="gpt-4o-mini",
+            cost_policy="paid-allowed",
+        ),
+        activate=True,
+    )
+    registry.add_profile(
+        LLMProfile(
+            name="p-groq",
+            provider_id="groq",
+            model="llama-3.3-70b-versatile",
+            cost_policy="paid-allowed",
+        )
+    )
+    registry.configure_fallback(enabled=True, fallback_profiles=["p-groq"])
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("", encoding="utf-8")
+    dup_cfg = load_config(
+        env_file=empty_env,
+        overrides={"llm": {"profiles_path": profiles_path, "state_path": state_path}},
+        base_dir=tmp_path,
+    )
+    with pytest.raises(LLMProviderError) as iso_err:
+        create_llm_provider(
+            dup_cfg.llm,
+            env={"OPENAI_API_KEY": "identical-secret-value-123", "GROQ_API_KEY": "identical-secret-value-123"},
+        )
+    assert iso_err.value.category == "configuration_error"
+    assert "Credential isolation" in iso_err.value.message
+
+    # 3. Verify credentials loaded from a .env file reach run_discovery_pipeline without mutating os.environ!
+    from task_factory.analyzer.orchestrator import run_repository_analysis
+    from task_factory.discovery.orchestrator import run_discovery_pipeline
+    import subprocess
+
+    repo = tmp_path / "mini_repo"
+    (repo / "mypkg").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "mypkg"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n',
+        encoding="utf-8",
+    )
+    (repo / "mypkg" / "__init__.py").write_text("from .core import greet\n", encoding="utf-8")
+    (repo / "mypkg" / "core.py").write_text("def greet(name: str) -> str:\n    return f'hi {name}'\n", encoding="utf-8")
+    (repo / "tests" / "test_core.py").write_text("from mypkg import greet\n\ndef test_g():\n    assert greet('a') == 'hi a'\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    dotenv_secret = "or-dotenv-only-credential-7890"
+    dotenv_file = tmp_path / "custom_secrets.env"
+    dotenv_file.write_text(f"OPENROUTER_API_KEY={dotenv_secret}\n", encoding="utf-8")
+    for k in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CTF_LLM_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+
+    ws_root = tmp_path / "workspaces"
+    artifacts_dir = tmp_path / "artifacts"
+    cfg = load_config(
+        env_file=dotenv_file,
+        environ={},
+        overrides={
+            "repository": {
+                "path": repo,
+                "expected_base_commit": sha,
+                "expected_version": "0.1.0",
+            },
+            "workspace": {"root_dir": ws_root},
+            "artifacts_dir": artifacts_dir,
+            "llm": {
+                "provider": "openrouter",
+                "model": "qwen/qwen-2.5-coder-32b-instruct:free",
+                "cost_policy": "free-only",
+                "max_requests": 2,
+            },
+            "discovery": {
+                "candidate_pool_size": 1,
+                "selected_count": 1,
+                "max_regeneration_rounds": 0,
+                "enable_llm_semantic_checks": False,
+            },
+        },
+        base_dir=tmp_path,
+    )
+    run_repository_analysis(cfg, output_dir=artifacts_dir / "analysis")
+
+    seen_auth_headers: list[str] = []
+
+    def fake_discovery_safe_urlopen(req: urllib.request.Request, *, timeout: int = 30) -> Any:
+        del timeout
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        if "authorization" in hdrs:
+            seen_auth_headers.append(hdrs["authorization"])
+        if req.full_url == "https://openrouter.ai/api/v1/models":
+            return _DummyHTTPResponse(
+                {
+                    "data": [
+                        {
+                            "id": "qwen/qwen-2.5-coder-32b-instruct:free",
+                            "pricing": {"prompt": "0", "completion": "0"},
+                        }
+                    ]
+                }
+            )
+        return _DummyHTTPResponse(
+            {
+                "model": "qwen/qwen-2.5-coder-32b-instruct:free",
+                "choices": [{"message": {"content": '{"candidates": []}'}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+            }
+        )
+
+    monkeypatch.setattr("task_factory.llm.openai_provider.safe_urlopen", fake_discovery_safe_urlopen)
+    monkeypatch.setattr("task_factory.llm.model_catalog.safe_urlopen", fake_discovery_safe_urlopen)
+    report = run_discovery_pipeline(cfg)
+    assert report.status == "insufficient_candidates"
+    assert seen_auth_headers
+    assert all(h == f"Bearer {dotenv_secret}" for h in seen_auth_headers)
+
+
+def test_sdk_and_http_redirect_blocking_and_secret_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    # 1. OpenAI SDK transport configures httpx.Client(follow_redirects=False), closes it, and blocks 302.
+    httpx_clients: list[Any] = []
+
+    class _FakeHttpxClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.closed = False
+            httpx_clients.append(self)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeAPIStatusError(Exception):
+        def __init__(self, status_code: int, message: str) -> None:
+            super().__init__(message)
+            self.status_code = status_code
+
+    class _FakeSDKCompletions:
+        def create(self, **kwargs: Any) -> Any:
+            del kwargs
+            raise _FakeAPIStatusError(302, "Redirected with sk-sdkredirectsecret123")
+
+    class _FakeOpenAIClient:
+        def __init__(self, **kwargs: Any) -> None:
+            assert "http_client" in kwargs
+            self.chat = types.SimpleNamespace(completions=_FakeSDKCompletions())
+
+    fake_httpx = types.SimpleNamespace(Client=_FakeHttpxClient)
+    fake_openai = types.SimpleNamespace(
+        OpenAI=_FakeOpenAIClient,
+        AuthenticationError=type("AuthenticationError", (Exception,), {}),
+        PermissionDeniedError=type("PermissionDeniedError", (Exception,), {}),
+        RateLimitError=type("RateLimitError", (Exception,), {}),
+        APITimeoutError=type("APITimeoutError", (Exception,), {}),
+        APIConnectionError=type("APIConnectionError", (Exception,), {}),
+        APIStatusError=_FakeAPIStatusError,
+    )
+    monkeypatch.setitem(sys.modules, "httpx", fake_httpx)
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+    secret = "sk-sdkredirectsecret123"
+    sdk_provider = OpenAIProvider(
+        provider_id="custom-gw",
+        api_key=secret,
+        api_base_url="https://custom.example.com/v1",
+        transport="sdk",
+        max_retries=2,
+    )
+    with pytest.raises(LLMProviderError) as sdk_redir_err:
+        sdk_provider.generate(LLMRequest(messages=(LLMMessage(role="user", content="Ping"),), purpose="sdk_r"))
+    assert sdk_redir_err.value.category == "redirect_blocked"
+    assert sdk_redir_err.value.retryable is False
+    assert secret not in str(sdk_redir_err.value)
+    assert httpx_clients and httpx_clients[0].kwargs["follow_redirects"] is False
+    assert httpx_clients[0].closed is True
+
+    # 2. Gemini SDK passes follow_redirects=False in HttpOptions and blocks 307 redirects.
+    gem_http_options: list[dict[str, Any]] = []
+
+    class _FakeHttpOptions:
+        def __init__(self, **kwargs: Any) -> None:
+            gem_http_options.append(kwargs)
+
+    class _FakeGemModels:
+        def generate_content(self, **kwargs: Any) -> Any:
+            del kwargs
+            err = RuntimeError("307 Redirect AIzaGeminiRedirectSecret999")
+            err.status_code = 307  # type: ignore[attr-defined]
+            raise err
+
+    class _FakeGenaiClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+            self.models = _FakeGemModels()
+
+    fake_genai_types = types.SimpleNamespace(
+        HttpOptions=_FakeHttpOptions,
+        HttpRetryOptions=lambda **kw: kw,
+        GenerateContentConfig=lambda **kw: kw,
+    )
+    fake_genai = types.SimpleNamespace(Client=_FakeGenaiClient, types=fake_genai_types)
+    fake_google = types.SimpleNamespace(genai=fake_genai)
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_genai_types)
+
+    gem_secret = "AIzaGeminiRedirectSecret999"
+    gem_sdk = GeminiProvider(
+        api_key=gem_secret,
+        api_base_url="https://custom-gem.example.com/v1beta",
+        transport="sdk",
+        max_retries=2,
+    )
+    with pytest.raises(LLMProviderError) as gem_redir_err:
+        gem_sdk.generate(LLMRequest(messages=(LLMMessage(role="user", content="Ping"),), purpose="gem_r"))
+    assert gem_redir_err.value.category == "redirect_blocked"
+    assert gem_redir_err.value.retryable is False
+    assert gem_secret not in str(gem_redir_err.value)
+    assert gem_http_options[0]["client_args"] == {"follow_redirects": False}
+    assert gem_http_options[0]["httpx_client"].closed is True
+
+
+def test_shared_budget_preserved_across_retries_adaptation_and_fallback() -> None:
+    shared_budget = LLMBudgetTracker(max_requests=5, max_total_tokens=20_000)
+
+    def or_rate_limited(req: urllib.request.Request, timeout: int) -> Any:
+        del timeout
+        raise _http_error(req.full_url, 429, {"error": {"message": "OpenRouter busy"}})
+
+    groq_calls = 0
+
+    def groq_adapt_then_ok(req: urllib.request.Request, timeout: int) -> Any:
+        nonlocal groq_calls
+        del timeout
+        groq_calls += 1
+        body = json.loads(req.data.decode("utf-8"))  # type: ignore[union-attr]
+        if groq_calls == 1:
+            raise _http_error(
+                req.full_url,
+                400,
+                {"error": {"message": "Unsupported value: 'temperature' not allowed"}},
+            )
+        assert "temperature" not in body
+        return _DummyHTTPResponse(
+            {
+                "model": body["model"],
+                "choices": [{"message": {"content": '{"done": true}'}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+            }
+        )
+
+    p1 = OpenAIProvider(
+        provider_id="openrouter",
+        profile_name="or-primary",
+        cost_policy="paid-allowed",
+        api_key="or-budget-key-1",
+        api_base_url="https://openrouter.ai/api/v1",
+        model="m1",
+        max_retries=1,
+        retry_backoff_seconds=0.0,
+        transport="http",
+        urlopen_fn=or_rate_limited,
+        sleep_fn=lambda _s: None,
+    )
+    p2 = OpenAIProvider(
+        provider_id="groq",
+        profile_name="groq-fallback",
+        cost_policy="paid-allowed",
+        api_key="groq-budget-key-2",
+        api_base_url="https://api.groq.com/openai/v1",
+        model="m2",
+        max_retries=2,
+        retry_backoff_seconds=0.0,
+        transport="http",
+        urlopen_fn=groq_adapt_then_ok,
+        sleep_fn=lambda _s: None,
+    )
+    chain = FallbackLLMProvider([p1, p2], budget=shared_budget)
+    resp = chain.generate(
+        LLMRequest(
+            messages=(LLMMessage(role="user", content="Run fallback + adapt"),),
+            purpose="shared_budget_adapt",
+            json_required_keys=("done",),
+        )
+    )
+    assert resp.parsed_json == {"done": True}
+    assert resp.fallback_used is True
+    assert resp.adapted_parameters == ("temperature->omitted",)
+    # 2 failed attempts on primary + 1 failed 400 + 1 succeeded attempt on fallback = 4 total attempts, 1 logical call!
+    assert shared_budget.transport_attempts_made == 4
+    assert shared_budget.logical_requests_made == 1
+    assert shared_budget.failed_transport_attempts == 3
+    assert shared_budget.per_provider_attempts == {"openrouter": 2, "groq": 2}
+    assert shared_budget.total_tokens == 20
+    assert shared_budget.reserved_tokens_in_flight == 0
+

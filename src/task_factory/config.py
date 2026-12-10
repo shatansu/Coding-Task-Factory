@@ -948,6 +948,7 @@ class FactoryConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
     artifacts_dir: Path = Path("artifacts")
+    env_file: Path | None = None
     config_source: str = "defaults"
 
     def __post_init__(self) -> None:
@@ -956,6 +957,15 @@ class FactoryConfig:
             "artifacts_dir",
             _coerce_path(self.artifacts_dir, field_name="artifacts_dir"),
         )
+        if self.env_file is not None:
+            if isinstance(self.env_file, str) and not self.env_file.strip():
+                object.__setattr__(self, "env_file", None)
+            else:
+                object.__setattr__(
+                    self,
+                    "env_file",
+                    _coerce_path(self.env_file, field_name="env_file"),
+                )
 
     def resolve_paths(self, base_dir: Path | None = None) -> FactoryConfig:
         """Resolve all relative paths consistently against `base_dir` (default: CWD)."""
@@ -1036,6 +1046,7 @@ class FactoryConfig:
                 weights=self.discovery.weights,
             ),
             artifacts_dir=_resolve(self.artifacts_dir),
+            env_file=_resolve(self.env_file) if self.env_file else None,
             config_source=self.config_source,
         )
 
@@ -1065,6 +1076,7 @@ class FactoryConfig:
             "llm",
             "discovery",
             "artifacts_dir",
+            "env_file",
             "config_source",
         }
         unknown = set(data.keys()) - known_top_keys
@@ -1166,6 +1178,7 @@ class FactoryConfig:
             llm=LLMConfig(**llm_data),
             discovery=DiscoveryConfig(**discovery_data),
             artifacts_dir=data.get("artifacts_dir", Path("artifacts")),
+            env_file=data.get("env_file"),
             config_source=str(data.get("config_source", source)),
         )
 
@@ -1410,6 +1423,7 @@ def load_config(
 
     dotenv_patch: dict[str, Any] = {}
     if resolved_env_file is not None:
+        data["env_file"] = resolved_env_file
         dotenv_values = parse_env_file(resolved_env_file)
         dotenv_patch = _env_to_nested_dict(dotenv_values)
         if dotenv_patch:
